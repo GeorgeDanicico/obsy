@@ -23,6 +23,12 @@ RUN apk add --no-cache docker-cli \
 COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
 
+# Compose runs the container as the host owner (OBSY_UID, default 1000), not as nextjs, so the app files
+# must be world-readable, and Next's runtime cache directory must be writable by any user.
+RUN chmod -R a+rX /app \
+  && mkdir -p /app/.next/cache \
+  && chmod 1777 /app/.next/cache
+
 USER nextjs
 EXPOSE 3000
 
