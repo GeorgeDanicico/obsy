@@ -1,0 +1,31 @@
+{
+  "version": 2,
+  "services": [
+    {
+      "id": "expense-tracker",
+      "name": "Expense Tracker",
+      "accent": "violet",
+      "containers": [
+        { "name": "expense-tracker-web", "role": "web" },
+        { "name": "expense-tracker-worker", "role": "worker" }
+      ],
+      "checks": [
+        {
+          "id": "home",
+          "type": "http",
+          "url": "http://host.docker.internal:3000/",
+          "interval": "60s",
+          "timeout": "5s",
+          "expect": { "status": [200, 299], "maxResponseMs": 2000, "bodyContains": null }
+        }
+      ],
+      "logs": { "requestMetrics": true },
+      "alerts": { "mute": false }
+    },
+    {
+      "id": "postgres",
+      "name": "Database",
+      "checks": [{ "id": "port", "type": "tcp", "host": "host.docker.internal", "port": 5432, "interval": "60s" }]
+    }
+  ]
+}
