@@ -6,7 +6,7 @@ import { Icon, type IconName } from "@/app/components/icons";
 import { CardLogMetrics, useLogMetrics, type MetricsState } from "@/app/components/log-metrics";
 import { AppShell, type DashboardTab } from "@/app/components/shell";
 import { containerLogsHref } from "@/lib/logs/view/filters";
-import type { AppMetrics, DashboardMetrics, ProcessMetrics } from "@/lib/metrics";
+import type { AppMetrics, DashboardMetrics, ProcessMetrics } from "@/lib/collector/snapshot";
 
 type Tab = DashboardTab;
 type ProcessSort = "cpu" | "memory";

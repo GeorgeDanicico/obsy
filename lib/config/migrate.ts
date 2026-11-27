@@ -10,7 +10,7 @@ import { parseJson } from "./json";
 import type { Check, ContainerRole, Service, ServicesConfig } from "./types";
 import { CONTAINER_NAME_PATTERN, ID_PATTERN, validateServicesConfig } from "./validate";
 
-/** An entry of the v1 apps.json (see `MonitoredApp` in lib/metrics.ts). */
+/** An entry of the v1 apps.json (a flat list of containers, before services). */
 export type V1App = {
   id: string;
   name: string;
