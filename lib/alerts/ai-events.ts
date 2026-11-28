@@ -25,7 +25,12 @@ export const AI_RATE_WINDOW_MS = 3_600_000;
 export const MAX_TITLE = 120;
 export const MAX_MESSAGE = 2000;
 export const MAX_DEDUPE_KEY = 64;
+export const MAX_BODY_BYTES = 16_384;
 const DEDUPE_KEY = /^[A-Za-z0-9._-]+$/;
+// Control characters (C0, DEL, C1) and bidi overrides/isolates, which could garble or visually rewrite the
+// Telegram message and the UI. The message may still use newlines and tabs.
+const BAD_TITLE_CHARS = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/;
+const BAD_MESSAGE_CHARS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/;
 const NO_STORE = { "Cache-Control": "no-store" };
 
 export type AiEventDeps = {
@@ -38,6 +43,27 @@ export type AiEventDeps = {
 
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) => NextResponse.json(body, { status, headers: { ...NO_STORE, ...headers } });
 
+/** The body as text, or null when it is longer than `max` bytes (stops reading there). */
+async function readCapped(request: Request, max: number): Promise<string | null> {
+  const declared = Number(request.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > max) return null;
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > max) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
 
 export async function handleAiEventPost(request: Request, deps: AiEventDeps): Promise<NextResponse> {
   const env = deps.env ?? process.env;
@@ -47,9 +73,11 @@ export async function handleAiEventPost(request: Request, deps: AiEventDeps): Pr
     return json({ error: "A valid Authorization: Bearer <OBSY_AI_TOKEN> header is required" }, 401, { "WWW-Authenticate": "Bearer" });
   }
 
+  const text = await readCapped(request, MAX_BODY_BYTES);
+  if (text === null) return json({ error: `Body must be at most ${MAX_BODY_BYTES} bytes` }, 413);
   let raw: unknown;
   try {
-    raw = await request.json();
+    raw = JSON.parse(text);
   } catch {
     return json({ error: "Body must be valid JSON" }, 400);
   }
@@ -76,11 +104,11 @@ export async function handleAiEventPost(request: Request, deps: AiEventDeps): Pr
     else severity = body.severity as Severity;
   }
   if (!resolveRequested || body.title !== undefined) {
-    if (typeof body.title !== "string" || body.title.trim() === "" || body.title.length > MAX_TITLE || /[\r\n]/.test(body.title)) errors.push(`title: must be 1-${MAX_TITLE} characters on one line`);
+    if (typeof body.title !== "string" || body.title.trim() === "" || body.title.length > MAX_TITLE || BAD_TITLE_CHARS.test(body.title)) errors.push(`title: must be 1-${MAX_TITLE} characters on one line, without control characters`);
     else title = body.title.trim();
   }
   if (!resolveRequested || body.message !== undefined) {
-    if (typeof body.message !== "string" || body.message.trim() === "" || body.message.length > MAX_MESSAGE) errors.push(`message: must be 1-${MAX_MESSAGE} characters`);
+    if (typeof body.message !== "string" || body.message.trim() === "" || body.message.length > MAX_MESSAGE || BAD_MESSAGE_CHARS.test(body.message)) errors.push(`message: must be 1-${MAX_MESSAGE} characters, without control characters other than newline and tab`);
     else message = body.message.trim();
   }
   if (body.serviceId !== undefined && typeof body.serviceId !== "string") errors.push("serviceId: must be a string");

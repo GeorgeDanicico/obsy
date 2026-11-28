@@ -79,9 +79,22 @@ describe("POST /api/alerts/events", () => {
       { ...valid, dedupeKey: "has space" },
       { ...valid, resolve: "yes" },
       { ...valid, resolve: true },
+      { ...valid, title: "nul\u0000byte" },
+      { ...valid, title: "esc \u001b[2J" },
+      { ...valid, title: "\u202eRESOLVED" },
+      { ...valid, title: "tab\there" },
+      { ...valid, message: "bell\u0007" },
+      { ...valid, message: "c1 \u0085" },
+      { ...valid, message: "isolate \u2066x\u2069" },
     ];
     for (const body of cases) expect((await post(body)).status, JSON.stringify(body)).toBe(422);
     expect((await post({ ...valid, title: "x".repeat(120), message: "m".repeat(2000), dedupeKey: "k".repeat(64) })).status).toBe(201);
+    expect((await post({ ...valid, message: "line 1\n\tline 2 <b>&amp;</b> *md* 🤖 äöü" })).status).toBe(201);
+  });
+
+  it("413 for a body over 16 KiB", async () => {
+    expect((await post({ ...valid, padding: "x".repeat(17_000) })).status).toBe(413);
+    expect(store.listAlertEvents()).toEqual([]);
   });
 
   it("422 for an unknown service", async () => {

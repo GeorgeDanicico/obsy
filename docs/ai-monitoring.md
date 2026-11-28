@@ -170,8 +170,8 @@ Body fields:
 | Field | Required | Rules |
 | --- | --- | --- |
 | `severity` | yes (not when resolving) | `info`, `warning` or `critical` |
-| `title` | yes (not when resolving) | 1 to 120 characters, one line |
-| `message` | yes (not when resolving) | 1 to 2000 characters |
+| `title` | yes (not when resolving) | 1 to 120 characters, one line, no control characters |
+| `message` | yes (not when resolving) | 1 to 2000 characters; newlines and tabs allowed, other control characters (including `\r`) and bidi overrides are not |
 | `serviceId` | no | must be an id from `services.json`; without it the event is about the host |
 | `dedupeKey` | no (needed to resolve) | 1 to 64 characters of letters, digits, `.`, `_`, `-` |
 | `resolve` | no | `true` resolves the open event with this `dedupeKey` (give the same `serviceId` if you raised it with one) |
@@ -181,7 +181,7 @@ Behaviour:
 - **Dedupe:** raising with a `dedupeKey` that is already firing returns `200 { ..., "deduplicated": true }` and sends nothing. Without a `dedupeKey` every call raises a new event.
 - **Resolve:** answers 404 if no open AI event has that `dedupeKey`. A resolved event sends a "Resolved" notification. Events never resolve on their own, so the agent must resolve them.
 - **Rate limit:** at most 10 new AI events per hour in total; beyond that, 429 with `Retry-After` (seconds). Deduplicated calls and resolves do not count.
-- **Errors:** 401 without a valid `OBSY_AI_TOKEN` (or when it is not set), 400 for a body that is not JSON, 422 with `{ "errors": [...] }` for invalid fields or an unknown `serviceId`.
+- **Errors:** 401 without a valid `OBSY_AI_TOKEN` (or when it is not set), 400 for a body that is not a JSON object, 413 for a body over 16 KiB, 422 with `{ "errors": [...] }` for invalid fields or an unknown `serviceId`.
 
 ## Suggested setup
 
