@@ -1,5 +1,6 @@
 import { checkWriteAccess } from "@/lib/auth";
-import { applyOverride, editAlertsConfig, type OverridePatch } from "@/lib/alerts/edit";
+import { getServicesConfig } from "@/lib/config/services";
+import { applyOverride, editAlertsConfig, knownServices, type OverridePatch } from "@/lib/alerts/edit";
 import { SEVERITIES } from "@/lib/alerts/types";
 import { fail, failure, isFailure, json, optionalString, readObject, unknownKeys } from "../../../_util";
 
@@ -38,7 +39,8 @@ export async function POST(request: Request, context: { params: Promise<{ ruleId
     patch.severity = severity as OverridePatch["severity"];
   }
 
-  const result = await editAlertsConfig((config) => applyOverride(config, ruleId, service, patch));
+  const known = knownServices(await getServicesConfig().catch(() => null));
+  const result = await editAlertsConfig((config) => applyOverride(config, ruleId, service, patch, known));
   if (isFailure(result)) return failure(result);
   return json({ overrides: result.config.overrides ?? [] });
 }

@@ -121,6 +121,19 @@ describe("overrides", () => {
     expect((await override({ service: 4 })).status).toBe(400);
   });
 
+  it("answers 404 for a service that does not exist (a typo would match nothing)", async () => {
+    expect((await override({ enabled: false, service: "expnse-tracker" }, "service-down")).status).toBe(404);
+    expect((await override({ threshold: 95, service: "host" })).status).toBe(200);
+    const rule = (body: object) => call(postRule as never, "alerts-rule", { body: { name: "p95", metric: "service.p95_ms", above: 800, severity: "critical", ...body } });
+    expect((await rule({ service: "expnse" })).status).toBe(404);
+    expect((await rule({ service: "host" })).status).toBe(404);
+    expect((await rule({ service: "expense-tracker" })).status).toBe(201);
+    const mute = (body: object) => call(postMute as never, "alerts-mute", { body: { duration: "1h", ...body } });
+    expect((await mute({ service: "expnse" })).status).toBe(404);
+    expect((await mute({ service: "host" })).status).toBe(201);
+    expect(stored().mutes).toEqual([expect.objectContaining({ service: "host" })]);
+  });
+
   it("answers 422 with the validator's messages", async () => {
     const response = await override({ for: "soon" });
     expect(response.status).toBe(422);
@@ -130,6 +143,15 @@ describe("overrides", () => {
     const fixed = await override({ threshold: 50 }, "service-down");
     expect(fixed.status).toBe(422);
     expect((await fixed.json()).errors[0]).toMatch(/has no threshold to change/);
+  });
+
+  it("a whole-file PUT and a concurrent edit do not lose each other's change", async () => {
+    const [edit, put] = await Promise.all([
+      override({ threshold: 85 }),
+      call(putConfig as never, "alerts-config", { method: "PUT", body: { version: 2, defaults: true, mutes: [{ service: "host", until: null }] } }),
+    ]);
+    expect([edit.status, put.status]).toEqual([200, 200]);
+    expect(stored()).toMatchObject({ overrides: [{ rule: "host-memory", threshold: 85 }], mutes: [{ service: "host", until: null }] });
   });
 
   it("refuses to edit while alerts.json on disk is invalid", async () => {

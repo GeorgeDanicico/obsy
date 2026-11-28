@@ -1,5 +1,6 @@
 import { checkWriteAccess } from "@/lib/auth";
-import { addMute, editAlertsConfig, MUTE_DURATIONS, removeMute, type MuteDuration } from "@/lib/alerts/edit";
+import { getServicesConfig } from "@/lib/config/services";
+import { addMute, editAlertsConfig, knownServices, MUTE_DURATIONS, removeMute, type MuteDuration } from "@/lib/alerts/edit";
 import { fail, failure, isFailure, json, optionalString, readObject, unknownKeys } from "../_util";
 
 export const dynamic = "force-dynamic";
@@ -24,7 +25,8 @@ export async function POST(request: Request) {
   const duration = body.duration;
   if (typeof duration !== "string" || (duration !== "resolved" && !(duration in MUTE_DURATIONS))) return fail(400, 'duration must be "1h", "8h", "24h" or "resolved"');
 
-  const result = await editAlertsConfig((config, now) => addMute(config, scope, duration as MuteDuration, now));
+  const known = knownServices(await getServicesConfig().catch(() => null));
+  const result = await editAlertsConfig((config, now) => addMute(config, scope, duration as MuteDuration, now, known));
   if (isFailure(result)) return failure(result);
   return json({ mute: result.result, mutes: result.config.mutes ?? [] }, 201);
 }
