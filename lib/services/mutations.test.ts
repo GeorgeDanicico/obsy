@@ -116,6 +116,14 @@ describe("checks", () => {
     expect(swapped.services[0].checks?.[0]).toEqual({ id: "home", type: "tcp", host: "h", port: 3000 });
     expect(validateServicesConfig(swapped)).toMatchObject({ ok: true });
   });
+  it("updateCheck merges nested objects (RFC 7396): null removes one nested field, arrays replace", () => {
+    const withExpect = updateCheck(base(), "expense-tracker", "home", { expect: { status: [200, 299], maxResponseMs: 500, bodyContains: "ok" } });
+    const trimmed = updateCheck(withExpect, "expense-tracker", "home", { expect: { maxResponseMs: null, status: [200, 204] } });
+    expect(trimmed.services[0].checks?.[0]).toEqual({ id: "home", type: "http", url: "http://host.docker.internal:3000/", expect: { status: [200, 204], bodyContains: "ok" } });
+    expect(validateServicesConfig(structuredClone(trimmed))).toMatchObject({ ok: true });
+    const muted = updateService(base(), "postgres", { alerts: { mute: true }, logs: { requestMetrics: false } });
+    expect(updateService(muted, "postgres", { logs: { requestMetrics: null } } as never).services[1]).toMatchObject({ alerts: { mute: true }, logs: {} });
+  });
   it("updateCheck errors", () => {
     fails(() => updateCheck(base(), "expense-tracker", "nope", {}), "not_found", /no check with id "nope"/);
     fails(() => updateCheck(base(), "ghost", "home", {}), "not_found", /ghost/);

@@ -1,9 +1,10 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { saveServicesConfig } from "@/lib/config";
+import { getAlertsConfig, saveAlertsConfig } from "@/lib/alerts/config";
+import { getServicesConfig, saveServicesConfig } from "@/lib/config";
 import { clearDiscoveryCache } from "@/lib/docker-discovery";
 import { GET, POST } from "./route";
 import { GET as DISCOVER } from "./discover/route";
@@ -147,6 +148,38 @@ describe("version conflicts", () => {
     expect((await DELETE(del as never, ctx({ id: "web" }))).status).toBe(409);
     const current = await version();
     expect((await PUT(write("PUT", { patch: { name: "Mine" } }, { "if-match": current }) as never, ctx({ id: "web" }))).status).toBe(200);
+  });
+});
+
+describe("hand edits and renames", () => {
+  it("refuses to save over an invalid hand edit (409 invalid_file), even with the current version", async () => {
+    const current = await version();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const broken = '{"version":2,"services":[{"id":"web","name":"Web","checks":[{"id":"home","type":"http","url":"http://h/"}]},{"id":"half",';
+    await writeFile(path.join(dir, "services.json"), broken);
+    await getServicesConfig(); // notices the broken file, keeps serving the last valid one
+    expect(await version()).toBe(current);
+    const response = await PUT(write("PUT", { patch: { name: "Mine" } }, { "if-match": current }) as never, ctx({ id: "web" }));
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: "invalid_file" });
+    expect(await readFile(path.join(dir, "services.json"), "utf8")).toBe(broken);
+  });
+
+  it("a rename moves the service's overrides, custom rules and mutes in alerts.json along", async () => {
+    await saveAlertsConfig({
+      version: 2,
+      defaults: true,
+      overrides: [{ rule: "service-down", service: "web", enabled: false }, { rule: "host-memory", threshold: 80 }],
+      rules: [{ id: "p95", name: "p95", service: "web", metric: "service.p95_ms", above: 800, severity: "warning" }],
+      mutes: [{ service: "web", until: null }],
+    } as never);
+    const response = await PUT(write("PUT", { patch: {}, newId: "site" }) as never, ctx({ id: "web" }));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ service: { id: "site" }, alertsUpdated: 3 });
+    const alerts = await getAlertsConfig();
+    expect(alerts.overrides?.map((o) => o.service)).toEqual(["site", undefined]);
+    expect(alerts.rules?.[0].service).toBe("site");
+    expect(alerts.mutes?.[0].service).toBe("site");
   });
 });
 

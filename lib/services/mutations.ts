@@ -57,10 +57,17 @@ function indexOfService(config: ServicesConfig, id: string): number {
   return index;
 }
 
+const isPlainObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/**
+ * JSON merge patch (RFC 7396): `null` removes a field, nested objects are merged the same way (so
+ * `{ expect: { maxResponseMs: null } }` removes only that limit), arrays and other values replace.
+ */
 function applyPatch<T extends object>(target: T, patch: Record<string, unknown>): T {
   const next: Record<string, unknown> = { ...(target as Record<string, unknown>) };
   for (const [key, value] of Object.entries(patch)) {
     if (value === null) delete next[key];
+    else if (isPlainObject(value)) next[key] = applyPatch(isPlainObject(next[key]) ? next[key] : {}, value);
     else if (value !== undefined) next[key] = value;
   }
   return next as T;

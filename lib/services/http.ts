@@ -37,13 +37,19 @@ export async function readBody(request: Request): Promise<{ ok: true; body: Reco
 export function errorResponse(error: unknown): NextResponse {
   const e = error as { name?: string; errors?: string[]; kind?: string; currentVersion?: string; message?: string };
   if (e?.name === "VersionConflictError") return json({ error: e.message, version: e.currentVersion }, 409);
+  if (e?.name === "ConfigFileInvalidError") return json({ error: e.message, code: "invalid_file" }, 409);
   if (e?.name === "ConfigValidationError") return json({ errors: e.errors }, 422);
   if (e?.name === "MutationError") return e.kind === "not_found" ? json({ error: e.errors?.[0], errors: e.errors }, 404) : json({ errors: e.errors }, 422);
   console.error("[obsy] services API error:", error);
   return json({ error: "Internal error" }, 500);
 }
 
-type Handler = (body: Record<string, unknown>) => { mutate: (config: ServicesConfig) => ServicesConfig; pick: (saved: ServicesConfig) => Record<string, unknown> };
+type Handler = (body: Record<string, unknown>) => {
+  mutate: (config: ServicesConfig) => ServicesConfig;
+  pick: (saved: ServicesConfig) => Record<string, unknown>;
+  /** Runs once the save succeeded (outside the services lock); its fields are added to the answer. */
+  after?: (saved: ServicesConfig) => Promise<Record<string, unknown>>;
+};
 
 /**
  * A guarded write: checks access, reads the JSON body (when `withBody`), saves the mutation under the lock
@@ -59,9 +65,10 @@ export async function guardedWrite(request: Request, build: Handler, options: { 
     body = read.body;
   }
   try {
-    const { mutate, pick } = build(body);
+    const { mutate, pick, after } = build(body);
     const saved = await saveMutation(mutate, { baseVersion: baseVersionOf(request, body) });
-    return json({ ...pick(saved.config), version: saved.version });
+    const extra = after ? await after(saved.config) : {};
+    return json({ ...pick(saved.config), ...extra, version: saved.version });
   } catch (error) {
     return errorResponse(error);
   }

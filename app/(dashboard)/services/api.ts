@@ -17,7 +17,9 @@ export async function writeJson<T = Record<string, unknown>>(method: "POST" | "P
       headers: { "x-obsy-action": "services-write", ...(body !== undefined ? { "content-type": "application/json" } : {}), ...(version ? { "if-match": `"${version}"` } : {}) },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
-    const data = (await response.json().catch(() => ({}))) as T & { error?: string; errors?: string[]; version?: string };
+    const data = (await response.json().catch(() => ({}))) as T & { error?: string; errors?: string[]; version?: string; code?: string };
+    // The file on disk is broken (a hand edit): reloading would not help, so say what is wrong.
+    if (response.status === 409 && data.code === "invalid_file") return { kind: "error", message: data.error ?? "services.json on disk is invalid" };
     if (response.status === 409) return { kind: "conflict", message: CONFLICT_MESSAGE };
     if (response.status === 422) return { kind: "invalid", errors: data.errors ?? [data.error ?? "Invalid service"] };
     if (response.status === 403) return { kind: "error", message: data.error ?? "Only the owner's Tailscale login can change Obsy" };

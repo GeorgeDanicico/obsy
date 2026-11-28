@@ -9,13 +9,24 @@
 
 import { createHash } from "node:crypto";
 
-import { getServicesConfig, saveServicesConfig, validateServicesConfig } from "../config";
+import { getServicesConfig, getServicesConfigStatus, saveServicesConfig, validateServicesConfig } from "../config";
 import type { ServicesConfig } from "../config/types";
 
 export class VersionConflictError extends Error {
   constructor(readonly currentVersion: string, readonly expected: string) {
     super(`services.json changed since it was loaded (version ${currentVersion}, expected ${expected})`);
     this.name = "VersionConflictError";
+  }
+}
+
+/**
+ * services.json on disk does not parse or validate (a hand edit in progress). Obsy serves the last valid version,
+ * whose version hash a client may well hold, so a save would silently replace the hand edit: refuse instead.
+ */
+export class ConfigFileInvalidError extends Error {
+  constructor(readonly detail: string) {
+    super(`services.json on disk is invalid (${detail}); fix or restore it before editing here`);
+    this.name = "ConfigFileInvalidError";
   }
 }
 
@@ -44,6 +55,8 @@ export type SaveOptions = { baseVersion?: string | null };
 export function saveMutation(mutate: (config: ServicesConfig) => ServicesConfig, options: SaveOptions = {}): Promise<{ config: ServicesConfig; version: string }> {
   return withServicesLock(async () => {
     const current = await getServicesConfig();
+    const fileError = getServicesConfigStatus().lastError;
+    if (fileError) throw new ConfigFileInvalidError(fileError.message);
     const currentVersion = configVersion(current);
     if (options.baseVersion && options.baseVersion !== currentVersion) throw new VersionConflictError(currentVersion, options.baseVersion);
     const config = await saveServicesConfig(mutate(current));
