@@ -61,18 +61,18 @@ One POST per batch of notifications, `content-type: application/json`, `user-age
       "severity": "critical",
       "ruleId": "service-down",
       "ruleName": "Service down",
-      "target": "expense-tracker",
+      "target": "expense-tracker:expense-tracker-web",
       "targetLabel": "Expense Tracker",
       "serviceId": "expense-tracker",
-      "message": "Expense Tracker is down",
-      "value": null,
-      "threshold": 0,
+      "message": "Expense Tracker is not running",
+      "value": 0,
+      "threshold": 1,
       "unit": "",
       "startedAt": "2026-11-28T11:58:00.000Z",
       "path": "/services/expense-tracker",
       "links": {
         "status": "/api/status",
-        "history": "/api/history?scope=service&id=expense-tracker&range=1h",
+        "history": "/api/history?scope=container&id=expense-tracker&range=1h",
         "logs": "/api/logs?container=expense-tracker&since=15m&level=warn"
       }
     }
@@ -81,7 +81,7 @@ One POST per batch of notifications, `content-type: application/json`, `user-age
 ```
 
 - `kind` is `firing`, `resolved` or `reminder`; `severity` is `info`, `warning` or `critical`.
-- `serviceId` and `links.logs` are present only for alerts about a service. `durationMs` is added for `resolved` and `reminder`. `test: true` marks a test. `source: "ai"` marks an AI-raised event (then `ruleName` is the event's title and `message` its text).
+- `serviceId` and `links.logs` are present only for alerts about a service. For an alert about one container (`target` is `<serviceId>:<container>`), `links.history` and `links.logs` use that container's app id (for example `expense-tracker-worker`), the `id` that `/api/history?scope=container` and `/api/logs?container=` take. `durationMs` is added for `resolved` and `reminder`. `test: true` marks a test. `source: "ai"` marks an AI-raised event (then `ruleName` is the event's title and `message` its text).
 - `links` and `path` are relative to your Obsy origin (the one you use over Tailscale). The webhook does not contain an absolute URL.
 - Headers when signed: `x-obsy-timestamp` (unix seconds) and `x-obsy-signature: sha256=<hex>`, an HMAC-SHA256 over `` `${timestamp}.${rawBody}` `` with `OBSY_WEBHOOK_SECRET`.
 - Delivery: any 2xx is success. 5xx, 408, 429 and network errors are retried by Obsy's queue; other 3xx and 4xx are logged and dropped (redirects are not followed).

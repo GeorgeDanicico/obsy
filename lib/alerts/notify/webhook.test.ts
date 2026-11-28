@@ -15,7 +15,8 @@ const n = (over: Partial<AlertNotification> = {}): AlertNotification => ({
 const channel = (over = {}) => async () => ({ enabled: true, url: URL_, ...over });
 const okFetch = () => vi.fn(async () => new Response("ok", { status: 200 })) as unknown as typeof fetch & ReturnType<typeof vi.fn>;
 function make(fetchFn: typeof fetch, extra: Partial<WebhookNotifierOptions> = {}) {
-  return new WebhookNotifier({ fetch: fetchFn, env: { OBSY_WEBHOOK_SECRET: "s3cret" }, hostname: "vps", now: () => T, channel: channel(), log: () => {}, ...extra });
+  const apps = async () => [{ id: "web", serviceId: "web", container: "web-app" }, { id: "web-worker", serviceId: "web", container: "web-worker" }];
+  return new WebhookNotifier({ fetch: fetchFn, env: { OBSY_WEBHOOK_SECRET: "s3cret" }, hostname: "vps", now: () => T, channel: channel(), log: () => {}, apps, ...extra });
 }
 const call = (f: ReturnType<typeof vi.fn>, i = 0) => {
   const init = f.mock.calls[i][1] as RequestInit;
@@ -33,9 +34,18 @@ describe("WebhookNotifier", () => {
       {
         eventId: "ev1", kind: "firing", severity: "warning", ruleId: "container-memory", ruleName: "Container memory", target: "web:web-worker", targetLabel: "Web worker",
         serviceId: "web", message: "Web worker: memory is 95 %", value: 95, threshold: 90, unit: "%", startedAt: "2026-11-28T11:59:00.000Z", path: "/services/web",
-        links: { status: "/api/status", history: "/api/history?scope=container&id=web&range=1h", logs: "/api/logs?container=web&since=15m&level=warn" },
+        // The worker container's own app id, not the service's primary (web) container.
+        links: { status: "/api/status", history: "/api/history?scope=container&id=web-worker&range=1h", logs: "/api/logs?container=web-worker&since=15m&level=warn" },
       },
     ]);
+  });
+
+  it("links the primary container and service-scope alerts by the service id", async () => {
+    const f = okFetch();
+    await make(f).deliver([n({ target: "web:web-app" }), n({ target: "web", metric: "service.error_rate", eventId: "ev2" })]);
+    const [primary, service] = call(f).body.notifications;
+    expect(primary.links).toMatchObject({ history: "/api/history?scope=container&id=web&range=1h", logs: "/api/logs?container=web&since=15m&level=warn" });
+    expect(service.links).toMatchObject({ history: "/api/history?scope=service&id=web&range=1h", logs: "/api/logs?container=web&since=15m&level=warn" });
   });
 
   it("adds durationMs on resolved, links host alerts without logs, flags AI events", async () => {

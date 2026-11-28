@@ -8,6 +8,8 @@
 import { createHmac } from "node:crypto";
 import os from "node:os";
 
+import { mapServicesToApps } from "../../collector/apps";
+import { getServicesConfig } from "../../config/services";
 import { getAlertsConfig, WEBHOOK_EVENTS, webhookOrigin, type WebhookChannel } from "../config";
 import type { AlertNotification, NotificationKind, Notifier } from "../types";
 
@@ -57,7 +59,20 @@ export type WebhookNotifierOptions = {
   hostname?: string;
   channel?: () => Promise<WebhookChannel | null>;
   log?: (message: string) => void;
+  /** The monitored containers with their app ids (the `id` that /api/history and /api/logs take). */
+  apps?: () => Promise<readonly AppRef[]>;
 };
+
+/** A container of a service and its app id. */
+export type AppRef = { id: string; serviceId: string; container: string };
+
+async function defaultApps(): Promise<readonly AppRef[]> {
+  try {
+    return mapServicesToApps(await getServicesConfig());
+  } catch {
+    return [];
+  }
+}
 
 async function defaultChannel(): Promise<WebhookChannel | null> {
   try {
@@ -67,9 +82,14 @@ async function defaultChannel(): Promise<WebhookChannel | null> {
   }
 }
 
-/** Links to the read API for the data behind a notification. */
-export function linksFor(n: AlertNotification): WebhookNotification["links"] {
-  const id = encodeURIComponent(n.serviceId ?? n.target);
+/**
+ * Links to the read API for the data behind a notification. A container alert's target is
+ * "<serviceId>:<container name>"; its links use that container's app id (a worker's own logs, not the web app's).
+ */
+export function linksFor(n: AlertNotification, apps: readonly AppRef[] = []): WebhookNotification["links"] {
+  const [targetService, detail] = n.target.split(":");
+  const app = n.serviceId && targetService === n.serviceId && detail ? apps.find((a) => a.serviceId === n.serviceId && a.container === detail) : undefined;
+  const id = encodeURIComponent(app?.id ?? n.serviceId ?? n.target);
   let history: string;
   if (n.metric.startsWith("host.") || (!n.serviceId && n.target.split(":")[0] === "host")) history = "/api/history?scope=host&range=1h";
   else if (n.metric.startsWith("check.")) history = `/api/history?scope=check&id=${encodeURIComponent(n.target)}&range=1h`;
@@ -80,7 +100,7 @@ export function linksFor(n: AlertNotification): WebhookNotification["links"] {
   return links;
 }
 
-export function toWebhookNotification(n: AlertNotification): WebhookNotification {
+export function toWebhookNotification(n: AlertNotification, apps: readonly AppRef[] = []): WebhookNotification {
   return {
     eventId: n.eventId,
     kind: n.kind,
@@ -99,7 +119,7 @@ export function toWebhookNotification(n: AlertNotification): WebhookNotification
     ...(n.kind !== "firing" ? { durationMs: n.durationMs } : {}),
     ...(n.test ? { test: true as const } : {}),
     path: n.link,
-    links: linksFor(n),
+    links: linksFor(n, apps),
   };
 }
 
@@ -116,6 +136,7 @@ export class WebhookNotifier implements Notifier {
   private readonly hostname: string;
   private readonly channel: () => Promise<WebhookChannel | null>;
   private readonly log: (message: string) => void;
+  private readonly apps: () => Promise<readonly AppRef[]>;
 
   private lastSentAt: number | null = null;
   private lastError: { message: string; at: number } | null = null;
@@ -128,6 +149,7 @@ export class WebhookNotifier implements Notifier {
     this.hostname = options.hostname ?? (process.env.OBSY_HOSTNAME || os.hostname());
     this.channel = options.channel ?? defaultChannel;
     this.log = options.log ?? ((message) => console.error(`[obsy] ${message}`));
+    this.apps = options.apps ?? defaultApps;
   }
 
   private secret(): string | null {
@@ -161,12 +183,13 @@ export class WebhookNotifier implements Notifier {
     const selected = batch.filter((n) => n.test || (WEBHOOK_EVENTS.includes(n.kind) && events.includes(n.kind)));
     if (!selected.length) return;
 
+    const apps = await this.apps().catch(() => []);
     const payload: WebhookPayload = {
       version: 1,
       source: "obsy",
       host: this.hostname,
       sentAt: new Date(this.now()).toISOString(),
-      notifications: selected.map(toWebhookNotification),
+      notifications: selected.map((n) => toWebhookNotification(n, apps)),
     };
     const body = JSON.stringify(payload);
     const timestamp = String(Math.floor(this.now() / 1000));
