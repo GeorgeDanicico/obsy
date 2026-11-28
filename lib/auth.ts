@@ -15,12 +15,12 @@ export type WriteGuardResult = { ok: true; login: string | null } | { ok: false;
 export const ACTION_HEADER = "x-obsy-action";
 export const TAILSCALE_LOGIN_HEADER = "tailscale-user-login";
 
-export function ownerLogin(env: NodeJS.ProcessEnv = process.env): string | null {
+export function ownerLogin(env: Record<string, string | undefined> = process.env): string | null {
   const value = env.OBSY_OWNER_LOGIN?.trim();
   return value ? value.toLowerCase() : null;
 }
 
-export function checkWriteAccess(request: Request, action: string, env: NodeJS.ProcessEnv = process.env): WriteGuardResult {
+export function checkWriteAccess(request: Request, action: string, env: Record<string, string | undefined> = process.env): WriteGuardResult {
   if (request.headers.get(ACTION_HEADER) !== action) {
     return { ok: false, response: NextResponse.json({ error: `Missing ${ACTION_HEADER}: ${action} header` }, { status: 400 }) };
   }
@@ -34,6 +34,6 @@ export function checkWriteAccess(request: Request, action: string, env: NodeJS.P
 }
 
 /** For the Settings page: whether write actions are restricted, without revealing the login. */
-export function writeAccessStatus(env: NodeJS.ProcessEnv = process.env) {
+export function writeAccessStatus(env: Record<string, string | undefined> = process.env) {
   return { ownerRestricted: ownerLogin(env) !== null };
 }
