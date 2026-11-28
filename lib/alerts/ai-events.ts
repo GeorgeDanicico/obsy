@@ -14,6 +14,7 @@ import { getServicesConfig } from "../config/services";
 import type { ServicesConfig } from "../config/types";
 import { getStore } from "../store/store";
 import type { Store } from "../store/types";
+import { splitAiMessage } from "./integrations";
 import { HOST_TARGET } from "./rules";
 import { SEVERITIES, type AlertNotification, type NotificationKind, type Severity } from "./types";
 
@@ -37,11 +38,6 @@ export type AiEventDeps = {
 
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) => NextResponse.json(body, { status, headers: { ...NO_STORE, ...headers } });
 
-/** Splits the stored message ("title\nmessage") back into its parts. */
-const splitMessage = (stored: string) => {
-  const index = stored.indexOf("\n");
-  return index < 0 ? { title: stored, message: "" } : { title: stored.slice(0, index), message: stored.slice(index + 1) };
-};
 
 export async function handleAiEventPost(request: Request, deps: AiEventDeps): Promise<NextResponse> {
   const env = deps.env ?? process.env;
@@ -107,7 +103,7 @@ export async function handleAiEventPost(request: Request, deps: AiEventDeps): Pr
     const event = open.find((e) => (serviceId !== undefined ? e.target === target : e.target.endsWith(suffix)));
     if (!event) return json({ error: "No open AI event with this dedupeKey" }, 404);
     store.resolveAlertEvent(event.id, now);
-    const stored = splitMessage(event.message);
+    const stored = splitAiMessage(event.message);
     const eventService = event.target.split(":")[0];
     const svc = eventService === HOST_TARGET ? undefined : (await deps.services()).services.find((s) => s.id === eventService);
     deps.push(notification("resolved", { event, title: stored.title, message: stored.message || stored.title, svcId: svc?.id, svcName: svc?.name, now }));

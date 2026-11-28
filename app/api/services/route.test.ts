@@ -35,11 +35,11 @@ const url = "http://obsy.test/api/services";
 const write = (method: string, body?: unknown, headers: Record<string, string> = {}, action: string | null = "services-write") =>
   new Request(url, { method, headers: { ...(action ? { "x-obsy-action": action } : {}), ...headers }, body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body) });
 const ctx = <T extends object>(params: T) => ({ params: Promise.resolve(params) });
-const version = async () => (await (await GET()).json()).version as string;
+const version = async () => (await (await GET(new Request("http://obsy.test/api/services"))).json()).version as string;
 
 describe("GET /api/services", () => {
   it("returns config, status and version with no-store", async () => {
-    const response = await GET();
+    const response = await GET(new Request("http://obsy.test/api/services"));
     expect(response.headers.get("cache-control")).toBe("no-store");
     const body = await response.json();
     expect(body.config.services[0].id).toBe("web");

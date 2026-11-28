@@ -1,9 +1,12 @@
+import { checkReadAccess } from "@/lib/auth";
 import { getLogService } from "@/lib/logs/service";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
 export async function GET(request: Request) {
+  const access = checkReadAccess(request);
+  if (!access.ok) return access.response;
   return getLogService().handleStream(request);
 }
 

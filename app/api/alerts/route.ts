@@ -1,4 +1,5 @@
 import path from "node:path";
+import { checkReadAccess } from "@/lib/auth";
 import { getAlertEngine } from "@/lib/alerts/runtime";
 import { getAlertsConfig, getAlertsConfigStatus } from "@/lib/alerts/config";
 import { METRICS } from "@/lib/alerts/metrics";
@@ -14,6 +15,8 @@ export const runtime = "nodejs";
 const EVENT_LIMIT = 50;
 
 export async function GET(request: Request) {
+  const access = checkReadAccess(request);
+  if (!access.ok) return access.response;
   const params = new URL(request.url).searchParams;
   const service = params.get("service") || undefined;
   const state = params.get("state") || undefined;
@@ -30,7 +33,7 @@ export async function GET(request: Request) {
   try {
     events = getStore(path.join(configDir(), "obsy.db"))
       .listAlertEvents({ limit: EVENT_LIMIT, ...(service ? { serviceId: service } : {}), ...(state ? { state } : {}) })
-      .map((event) => ({ ...event, ruleName: names.get(event.ruleId) ?? event.ruleId, targetLabel: labels.get(event.target) ?? event.target }));
+      .map((event) => ({ ...event, ruleName: names.get(event.ruleId) ?? event.ruleId, targetLabel: labels.get(event.target) ?? (event.source === "ai" ? ((servicesConfig?.services ?? []).find((s) => s.id === event.target.split(":")[0])?.name ?? "Host") : event.target) }));
   } catch (error) {
     eventsError = error instanceof Error ? error.message : "History is unavailable";
   }

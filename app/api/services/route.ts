@@ -1,5 +1,7 @@
 import type { NextRequest } from "next/server";
 
+import { rejectBearer } from "@/lib/auth";
+
 import { getServicesConfig, getServicesConfigStatus } from "@/lib/config";
 import { addService } from "@/lib/services/mutations";
 import { guardedWrite, json } from "@/lib/services/http";
@@ -8,7 +10,9 @@ import { configVersion } from "@/lib/services/store";
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
-export async function GET() {
+export async function GET(request: Request) {
+  const access = rejectBearer(request);
+  if (!access.ok) return access.response;
   const config = await getServicesConfig();
   return json({ config, status: getServicesConfigStatus(), version: configVersion(config) });
 }

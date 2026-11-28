@@ -74,3 +74,25 @@ export function checkReadAccess(request: Request, env: Record<string, string | u
   if (bearerMatches(request, expected)) return { ok: true };
   return { ok: false, response: NextResponse.json({ error: "Invalid API token" }, { status: 401, headers: { "WWW-Authenticate": "Bearer" } }) };
 }
+
+/**
+ * Guard for GET endpoints that are for the browser only (settings, service config, container discovery): any
+ * `Authorization` header is refused, so neither API token reads them.
+ */
+export function rejectBearer(request: Request): { ok: true } | { ok: false; response: NextResponse } {
+  if (request.headers.has("authorization")) return { ok: false, response: NextResponse.json({ error: "This endpoint is not available to API tokens" }, { status: 403 }) };
+  return { ok: true };
+}
+
+/*
+ * Every GET route under app/api and its guard:
+ *
+ *   checkReadAccess (browser, or Bearer OBSY_API_TOKEN):
+ *     /api/status  /api/metrics  /api/history  /api/logs  /api/logs/metrics  /api/logs/stream
+ *     /api/alerts  /api/alerts/events (GET)
+ *   rejectBearer (browser only; 403 when an Authorization header is present):
+ *     /api/settings  /api/services  /api/services/discover
+ *
+ * Every POST/PUT/DELETE uses checkWriteAccess (which also refuses bearer tokens), except
+ * POST /api/alerts/events (Bearer OBSY_AI_TOKEN) and POST /api/services/validate (a dry run that writes nothing).
+ */

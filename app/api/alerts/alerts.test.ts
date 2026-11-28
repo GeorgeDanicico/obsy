@@ -15,6 +15,8 @@ import { DELETE as deleteRule } from "./rules/[ruleId]/route";
 import { POST as postMute, DELETE as deleteMute } from "./mutes/route";
 import { POST as postTest } from "./test/route";
 import { GET as getSettings } from "../settings/route";
+import { GET as getServices } from "../services/route";
+import { GET as getEvents } from "./events/route";
 import { PUT as putTelegram } from "../settings/telegram/route";
 
 vi.mock("@/lib/config/services", async (importOriginal) => ({
@@ -327,9 +329,9 @@ describe("Telegram settings and GET /api/settings", () => {
     const fetchMock = vi.fn(async (url: string) => new Response(JSON.stringify(String(url).endsWith("/getMe") ? { ok: true, result: { username: "obsy_test_bot" } } : { ok: true }), { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
 
-    const first = await getSettings();
+    const first = await getSettings(new Request("http://obsy.test/api/settings"));
     const text = JSON.stringify(await first.json());
-    const second = JSON.stringify(await (await getSettings()).json());
+    const second = JSON.stringify(await (await getSettings(new Request("http://obsy.test/api/settings"))).json());
     expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/getMe"))).toHaveLength(1);
     for (const serialized of [text, second]) {
       expect(serialized).not.toContain("SECRET-TOKEN-VALUE");
@@ -352,9 +354,42 @@ describe("Telegram settings and GET /api/settings", () => {
     delete process.env.TELEGRAM_CHAT_ID;
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
-    const body = await (await getSettings()).json();
+    const body = await (await getSettings(new Request("http://obsy.test/api/settings"))).json();
     expect(body.telegram).toMatchObject({ configured: false, verify: null, chatIdMasked: null });
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("AI & integrations settings and read access", () => {
+  const SECRETS = { OBSY_API_TOKEN: "tok-READ-123", OBSY_AI_TOKEN: "tok-AI-456", OBSY_WEBHOOK_SECRET: "tok-HOOK-789" };
+
+  it("reports the three tokens as booleans and never serializes a secret value", async () => {
+    Object.assign(process.env, SECRETS);
+    seed({ ...defaultAlertsConfig(), channels: { webhook: { enabled: true, url: "https://hooks.test/path?key=URL-SECRET-000" } } } as AlertsConfig);
+    const response = await getSettings(new Request("http://obsy.test/api/settings"));
+    const text = JSON.stringify(await response.json());
+    for (const value of [...Object.values(SECRETS), "URL-SECRET-000", "/path"]) expect(text).not.toContain(value);
+    const body = JSON.parse(text);
+    expect(body.integrations.tokens).toEqual({ OBSY_API_TOKEN: true, OBSY_AI_TOKEN: true, OBSY_WEBHOOK_SECRET: true });
+    expect(body.integrations.webhook).toMatchObject({ configured: true, enabled: true, urlHost: "https://hooks.test", signed: true });
+    expect(body.integrations.secretsEnvLines).toHaveLength(3);
+  });
+
+  it("keeps /api/settings and the service config browser-only, even with a valid read token", async () => {
+    process.env.OBSY_API_TOKEN = SECRETS.OBSY_API_TOKEN;
+    const headers = { authorization: `Bearer ${SECRETS.OBSY_API_TOKEN}` };
+    expect((await getSettings(new Request("http://obsy.test/api/settings", { headers }))).status).toBe(403);
+    expect((await getServices(new Request("http://obsy.test/api/services", { headers }))).status).toBe(403);
+  });
+
+  it("lets GET /api/alerts and /api/alerts/events through with the read token only", async () => {
+    process.env.OBSY_API_TOKEN = SECRETS.OBSY_API_TOKEN;
+    const good = { authorization: `Bearer ${SECRETS.OBSY_API_TOKEN}` };
+    expect((await getAlerts(new Request("http://obsy.test/api/alerts", { headers: good }))).status).toBe(200);
+    expect((await getAlerts(new Request("http://obsy.test/api/alerts", { headers: { authorization: "Bearer nope" } }))).status).toBe(401);
+    expect((await getAlerts(new Request("http://obsy.test/api/alerts", { headers: { authorization: `Bearer ${SECRETS.OBSY_API_TOKEN}`.replace("READ", "AI") } }))).status).toBe(401);
+    expect((await getEvents(new Request("http://obsy.test/api/alerts/events", { headers: good }))).status).toBe(200);
+    expect((await getAlerts(new Request("http://obsy.test/api/alerts"))).status).toBe(200);
   });
 });
 

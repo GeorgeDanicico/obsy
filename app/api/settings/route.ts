@@ -1,6 +1,7 @@
 import path from "node:path";
 import pkg from "@/package.json";
-import { writeAccessStatus } from "@/lib/auth";
+import { rejectBearer, writeAccessStatus } from "@/lib/auth";
+import { integrationsStatus, SECRETS_ENV_LINES } from "@/lib/alerts/integrations";
 import { getAlertsConfig, getAlertsConfigStatus, resolveAlertsConfig } from "@/lib/alerts/config";
 import { getAlertEngine } from "@/lib/alerts/runtime";
 import { cachedVerify } from "@/lib/alerts/verify-cache";
@@ -16,7 +17,9 @@ export const runtime = "nodejs";
 
 const DAY_MS = 86_400_000;
 
-export async function GET() {
+export async function GET(request: Request) {
+  const access = rejectBearer(request);
+  if (!access.ok) return access.response;
   // Load both files once so their status (loadedAt, lastError) is current.
   const alerts = await getAlertsConfig().catch(() => null);
   await getServicesConfig().catch(() => {});
@@ -38,6 +41,7 @@ export async function GET() {
   return json({
     telegram: { ...status, verify, quietHours: channel?.quietHours ?? null, repeat: channel?.repeat ?? null, notifyResolved: channel?.notifyResolved ?? true },
     access: writeAccessStatus(),
+    integrations: { ...integrationsStatus(await getAlertEngine().webhook.refresh()), secretsEnvLines: SECRETS_ENV_LINES },
     config: { dir: configDir(), services: getServicesConfigStatus(), alerts: getAlertsConfigStatus() },
     storage: { ...storage, retention: { rawDays: RETENTION.rawMs / DAY_MS, hourlyDays: RETENTION.hourlyMs / DAY_MS } },
     collector: {

@@ -427,6 +427,7 @@ a.outline-button { text-decoration: none; }
 .al-test { display: grid; gap: 8px; justify-items: end; }
 .al-test .detail-error, .al-test .restart-message { margin-top: 0; max-width: 420px; }
 
+.ai-badge { background: #ece9ff; border-radius: 4px; color: var(--purple); display: inline-block; font-size: 10px; font-weight: 700; letter-spacing: .04em; margin-right: 6px; padding: 1px 5px; vertical-align: 1px; }
 .st-grid { align-items: start; display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 .st-col { display: grid; gap: 14px; }
 .st-card { margin-bottom: 0; min-width: 0; }

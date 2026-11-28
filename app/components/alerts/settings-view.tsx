@@ -17,6 +17,11 @@ type SettingsBody = {
     quietHours: { from: string; to: string } | null; repeat: string | null; notifyResolved: boolean;
   };
   access: { ownerRestricted: boolean };
+  integrations: {
+    webhook: { configured: boolean; enabled: boolean; urlHost: string | null; events: string[]; signed: boolean; lastSentAt: string | null; lastError: { message: string; at: string } | null };
+    tokens: { OBSY_API_TOKEN: boolean; OBSY_AI_TOKEN: boolean; OBSY_WEBHOOK_SECRET: boolean };
+    secretsEnvLines: string[];
+  };
   config: { dir: string; services: FileStatus; alerts: FileStatus };
   storage: { path?: string; sizeBytes?: number; rows?: Record<string, number>; error?: string; retention: { rawDays: number; hourlyDays: number } };
   collector: { started: boolean; lastSnapshotAt: string | null; lastHistoryWriteAt: string | null; lastLogMetricsAt: string | null; store: { open: boolean; error: string | null }; jobs: { name: string; runs: number; failures: number; lastFinishedAt: string | null; lastError: { message: string; at: string } | null }[] };
@@ -77,6 +82,31 @@ function TelegramCard({ data, reload }: { data: SettingsBody["telegram"]; reload
   </section>;
 }
 
+const setChip = (isSet: boolean) => <span className={`al-chip ${isSet ? "al-ok" : "al-pending"}`}>{isSet ? "set" : "not set"}</span>;
+
+function IntegrationsCard({ data, reload }: { data: SettingsBody["integrations"]; reload: () => void }) {
+  const { webhook, tokens } = data;
+  return <section className="panel st-card" aria-label="AI and integrations">
+    <div className="panel-heading"><div><h2>AI &amp; integrations</h2><p>A webhook for alerts, a read-only token for an AI agent, and a token that lets it raise its own alerts</p></div>
+      <span className={`al-chip ${webhook.configured && webhook.enabled ? "al-ok" : "al-pending"}`}>{!webhook.configured ? "no webhook" : webhook.enabled ? "webhook on" : "webhook off"}</span></div>
+    {webhook.configured
+      ? <>
+        <Row label="Webhook">{webhook.urlHost ?? "—"} <small className="st-hint">{webhook.enabled ? "enabled" : "disabled"} · events: {webhook.events.join(", ") || "none"}</small></Row>
+        <Row label="Signing">{webhook.signed ? "signed (HMAC-SHA256)" : <span className="text-bad">UNSIGNED: set OBSY_WEBHOOK_SECRET so the receiver can verify requests</span>}</Row>
+        <Row label="Last delivery">{webhook.lastSentAt ? `${timeAgo(webhook.lastSentAt)} (${new Date(webhook.lastSentAt).toLocaleString()})` : "never"}</Row>
+        <Row label="Last error">{webhook.lastError ? <span className="text-bad">{webhook.lastError.message} <small>({timeAgo(webhook.lastError.at)})</small></span> : "none"}</Row></>
+      : <p className="st-line">No webhook configured. Add <code>channels.webhook</code> with a <code>url</code> to <code>alerts.json</code>; see <code>docs/ai-monitoring.md</code>.</p>}
+    <Row label="OBSY_API_TOKEN">{setChip(tokens.OBSY_API_TOKEN)} <small className="st-hint">read-only API for an AI agent</small></Row>
+    <Row label="OBSY_AI_TOKEN">{setChip(tokens.OBSY_AI_TOKEN)} <small className="st-hint">lets an AI agent raise its own alerts</small></Row>
+    <Row label="OBSY_WEBHOOK_SECRET">{setChip(tokens.OBSY_WEBHOOK_SECRET)} <small className="st-hint">signs webhook requests</small></Row>
+    {tokens.OBSY_API_TOKEN && tokens.OBSY_AI_TOKEN && tokens.OBSY_WEBHOOK_SECRET ? null : <div className="st-setup">
+      <p>Add to <code>~/.config/obsy/secrets.env</code>, then restart Obsy:</p>
+      <pre>{data.secretsEnvLines.join("\n")}</pre>
+      <p className="st-hint">Generate each value with <code>openssl rand -hex 32</code>. Values are never shown here.</p></div>}
+    {webhook.configured ? <div className="st-actions"><TestNotification onDone={reload} perNotifier /></div> : null}
+  </section>;
+}
+
 function FileLine({ name, status }: { name: string; status: FileStatus }) {
   return <div className="st-file"><div><strong>{name}</strong><code>{status.path}</code></div>
     {status.lastError ? <div className="detail-error"><Icon name="alert" size={15} />{status.lastError.message}</div> : <span className="al-chip al-ok">OK{status.loadedAt ? ` · ${timeAgo(status.loadedAt)}` : ""}</span>}
@@ -93,7 +123,7 @@ export function SettingsView() {
   return <>
     <div className="page-heading"><div><p className="eyebrow">Obsy</p><h1>Settings</h1><p className="subheading">Notifications, access, configuration files and what Obsy itself uses.</p></div></div>
     <div className="st-grid">
-      <TelegramCard data={data.telegram} reload={reload} />
+      <div className="st-col"><TelegramCard data={data.telegram} reload={reload} /><IntegrationsCard data={data.integrations} reload={reload} /></div>
       <div className="st-col">
         <section className="panel st-card">
           <div className="panel-heading"><div><h2>Access</h2><p>Who can change things</p></div><span className={`al-chip ${access.ownerRestricted ? "al-ok" : "al-pending"}`}>{access.ownerRestricted ? "owner only" : "not restricted"}</span></div>
