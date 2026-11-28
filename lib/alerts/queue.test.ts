@@ -49,7 +49,7 @@ describe("notification queue", () => {
     expect(queue.status()).toMatchObject({ waiting: 0, inFlight: 0, delivered: 2, failed: 0 });
   });
 
-  it("retries a failed delivery with backoff, at most 3 times, without holding up new batches", async () => {
+  it("retries a failed delivery with backoff; what arrives meanwhile joins the retry, in order", async () => {
     const flaky = new RecordingNotifier("flaky");
     flaky.failuresLeft = 2;
     const logs: string[] = [];
@@ -58,29 +58,36 @@ describe("notification queue", () => {
     await vi.advanceTimersByTimeAsync(10_000);
     expect(flaky.attempts).toBe(1);
     expect(queue.status()).toMatchObject({ inFlight: 1, lastError: { notifier: "flaky", message: "send failed" } });
-    queue.push(note("b"));
-    await vi.advanceTimersByTimeAsync(5_000); // retry 1 of "a" (fails), "b" window still open
+    queue.push(note("a", "resolved"));
+    await vi.advanceTimersByTimeAsync(5_000); // retry 1 of "a" (fails), the resolved one's window is still open
     expect(flaky.attempts).toBe(2);
-    await vi.advanceTimersByTimeAsync(5_000); // "b" goes out
-    expect(flaky.batches.map((batch) => batch[0].ruleId)).toEqual(["b"]);
-    await vi.advanceTimersByTimeAsync(30_000); // retry 2 of "a" succeeds
-    expect(flaky.batches.map((batch) => batch[0].ruleId)).toEqual(["b", "a"]);
-    expect(queue.status()).toMatchObject({ inFlight: 0, delivered: 2, failed: 0 });
+    await vi.advanceTimersByTimeAsync(5_000); // the window closes: the resolved one waits, it never overtakes its firing
+    expect(flaky.batches).toEqual([]);
+    await vi.advanceTimersByTimeAsync(30_000); // retry 2 carries both
+    expect(flaky.batches.map((batch) => batch.map((n) => `${n.kind}:${n.ruleId}`))).toEqual([["firing:a", "resolved:a"]]);
+    expect(queue.status()).toMatchObject({ inFlight: 0, delivered: 1, failed: 0 });
     expect(logs).toEqual([]);
   });
 
-  it("gives up after 3 retries and logs once; other notifiers are unaffected", async () => {
+  it("keeps retrying for about an hour (a network blip must not lose a firing alert), then gives up and logs once; other notifiers are unaffected", async () => {
     const broken = new RecordingNotifier("broken");
     broken.failuresLeft = 100;
     const ok = new RecordingNotifier("ok");
     const logs: string[] = [];
     const queue = createNotificationQueue({ notifiers: [broken, ok], log: (m) => logs.push(m) });
     queue.push(note("a"));
-    await vi.advanceTimersByTimeAsync(10_000 + 5_000 + 30_000 + 120_000 + 1);
-    expect(broken.attempts).toBe(4);
+    await vi.advanceTimersByTimeAsync(10_000 + 3_000_000);
+    expect(broken.attempts).toBe(7);
     expect(ok.batches).toHaveLength(1);
-    expect(queue.status()).toMatchObject({ inFlight: 0, delivered: 1, failed: 1 });
-    expect(logs).toEqual([expect.stringContaining('alert notifier "broken" failed 4× and gave up on 1 notification(s): send failed')]);
+    broken.failuresLeft = 0;
+    await vi.advanceTimersByTimeAsync(1_000_000);
+    expect(broken.batches).toHaveLength(1);
+
+    broken.failuresLeft = 100;
+    queue.push(note("b"));
+    await vi.advanceTimersByTimeAsync(10_000 + 5_000 + 30_000 + 120_000 + 300_000 + 600_000 + 900_000 + 1_800_000 + 1);
+    expect(queue.status()).toMatchObject({ inFlight: 0, failed: 1 });
+    expect(logs).toEqual([expect.stringContaining('alert notifier "broken" failed 8× and gave up on 1 notification(s): send failed')]);
   });
 
   it("flush closes the window and waits for deliveries", async () => {
