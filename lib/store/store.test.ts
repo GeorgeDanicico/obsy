@@ -41,6 +41,18 @@ describe("schema", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  it("closes the database when opening fails, so retries do not leak file handles", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "obsy-store-"));
+    const file = path.join(dir, "obsy.db");
+    fs.writeFileSync(file, "this is not a sqlite database, just some text that is long enough to have a header".repeat(20));
+    const fds = () => fs.readdirSync("/proc/self/fd").length;
+    expect(() => openStore(file)).toThrow();
+    const before = fds();
+    for (let i = 0; i < 5; i++) expect(() => openStore(file)).toThrow();
+    expect(fds()).toBe(before);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
   it("getStore returns one instance", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "obsy-store-"));
     const a = getStore(path.join(dir, "a.db"));

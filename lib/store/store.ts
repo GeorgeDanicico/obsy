@@ -61,6 +61,20 @@ export function openStore(filePath: string = defaultDbPath()): Store {
   if (!inMemory) fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const { DatabaseSync: Db } = loadSqlite();
   const db: DatabaseSync = new Db(filePath);
+  try {
+    return createStore(db, filePath, inMemory);
+  } catch (error) {
+    // A corrupt file or a failed migration: close it, or every retry (collector: every 5 minutes) leaks a handle.
+    try {
+      db.close();
+    } catch {
+      /* ignore */
+    }
+    throw error;
+  }
+}
+
+function createStore(db: DatabaseSync, filePath: string, inMemory: boolean): Store {
   db.exec("PRAGMA busy_timeout = 3000");
   if (!inMemory) db.exec("PRAGMA journal_mode = WAL");
   db.exec("PRAGMA synchronous = NORMAL");
