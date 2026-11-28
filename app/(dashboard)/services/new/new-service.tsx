@@ -56,6 +56,7 @@ export function NewService() {
           <div><dt>Compose</dt><dd>{c.composeProject ? `${c.composeProject}${c.composeService ? ` / ${c.composeService}` : ""}` : "—"}</dd></div>
           <div><dt>Ports</dt><dd>{portsText(c)}</dd></div></dl>
         <button className="primary-button" onClick={() => begin(fromService(c.suggested, { idEdited: false }), `from ${c.container}`)} type="button">Use this</button>
+        {c.hint ? <small className="sf-hint">{c.hint}</small> : null}
         {c.suggested.containers && c.suggested.containers.length > 1 ? <small className="sf-hint">Adds the whole compose project ({c.suggested.containers.length} containers); remove any you do not want.</small> : null}
       </div>)}</div>
         : !discovery.data?.error ? <div className="notice"><div className="notice-icon"><Icon name="box" size={18} /></div><div><strong>No unmonitored containers found</strong><p>Every running container is already in a service. You can still start from scratch.</p></div></div> : null}

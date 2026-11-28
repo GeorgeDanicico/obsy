@@ -4,6 +4,7 @@ import { execFile } from "node:child_process";
 import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 
+import { inspectNetworkContext, reachPort, urlFor, type NetworkContext } from "../docker-network";
 import { backupsDir } from "./dir";
 import { writeFileAtomic } from "./file-store";
 import { parseJson } from "./json";
@@ -34,6 +35,11 @@ export type MigrationReport = {
 export type MigrateOptions = {
   /** true: exists; false: definitely missing (dropped); undefined: unknown (kept). */
   containerExists?: (name: string) => boolean | undefined;
+  /**
+   * Obsy's own networks and the inspected containers: a health URL on the host (host.docker.internal, localhost)
+   * is rewritten to the address Obsy can actually reach. Missing (Docker unknown): URLs are kept as they are.
+   */
+  network?: NetworkContext | null;
 };
 
 type Entry = {
@@ -66,6 +72,30 @@ function isHttpUrl(value: string) {
   } catch {
     return false;
   }
+}
+
+const HOST_LOCAL = new Set(["host.docker.internal", "localhost", "127.0.0.1", "[::1]"]);
+export const UNREACHABLE_HEALTH_WARNING = "health URL not reachable from Obsy's network; relying on Docker state/healthcheck";
+
+/**
+ * A v1 health URL pointed at a port published on the host, which a container cannot reach when the port is bound to
+ * 127.0.0.1. Rewrites it to what Obsy can reach (keeping path and query): `{ url }`, or `{ url: undefined }` when
+ * nothing reaches it. Unchanged when the URL is not on the host, the port is not the container's, or Docker is unknown.
+ */
+export function reachableHealthUrl(raw: string, container: string, network: NetworkContext | null | undefined): { url?: string; note?: string } {
+  const url = new URL(raw);
+  if (!HOST_LOCAL.has(url.hostname.toLowerCase()) || !network || network.self.kind === "unknown") return { url: raw };
+  const target = network.containers.get(container);
+  if (!target) return { url: raw };
+  const hostPort = url.port ? Number(url.port) : url.protocol === "https:" ? 443 : 80;
+  const mapped = target.ports.find((p) => p.bindings.some((b) => b.hostPort === hostPort));
+  if (!mapped) return { url: raw };
+  const reach = reachPort(network.self, target, mapped.container, hostPort);
+  if (reach.kind === "unknown") return { url: raw };
+  if (reach.kind === "unreachable") return { note: `${UNREACHABLE_HEALTH_WARNING} (${raw}: ${reach.reason})` };
+  const next = urlFor(reach, url);
+  if (next === url.toString()) return { url: raw };
+  return { url: next, note: `healthUrl ${raw} rewritten to ${next} (${reach.kind === "network" ? `shared Docker network ${reach.network}` : reach.kind === "loopback" ? "Obsy runs on the host" : "published on the host"})` };
 }
 
 const isWorkerish = (entry: Entry) => entry.id.includes("worker") || entry.container.includes("worker");
@@ -134,8 +164,11 @@ export function migrateV1(apps: unknown, options: MigrateOptions = {}): { config
     const accent = typeof raw.accent === "string" && /^[a-z][a-z0-9-]{0,31}$/.test(raw.accent) ? raw.accent : undefined;
     let healthUrl: string | undefined;
     if (typeof raw.healthUrl === "string" && raw.healthUrl) {
-      if (isHttpUrl(raw.healthUrl)) healthUrl = raw.healthUrl;
-      else report.warnings.push(`${label}: healthUrl is not an http(s) URL; no check added`);
+      if (isHttpUrl(raw.healthUrl)) {
+        const reachable = reachableHealthUrl(raw.healthUrl, container, options.network);
+        healthUrl = reachable.url;
+        if (reachable.note) report.warnings.push(`${label}: ${reachable.note}`);
+      } else report.warnings.push(`${label}: healthUrl is not an http(s) URL; no check added`);
     }
     entries.push({ v1Id: label, id, name, container, port, healthUrl, accent });
   });
@@ -221,6 +254,8 @@ export type EnsureServicesConfigOptions = {
   save: (config: ServicesConfig) => Promise<unknown>;
   env?: Record<string, string | undefined>;
   containerExists?: (name: string) => Promise<boolean | undefined>;
+  /** Obsy's networks and the v1 containers (default: `docker inspect`); null when Docker cannot be asked. */
+  inspectNetwork?: (names: string[]) => Promise<NetworkContext | null>;
   now?: () => Date;
   log?: (message: string) => void;
 };
@@ -246,7 +281,9 @@ export async function ensureServicesConfigAt(options: EnsureServicesConfigOption
   const v1 = await readV1Apps(options.env);
   const names = (v1?.apps ?? []).flatMap((app) => (isObject(app) && typeof app.container === "string" ? [app.container] : []));
   const answers = new Map(await Promise.all(names.map(async (name) => [name, await containerExists(name)] as const)));
-  const { config, report } = migrateV1(v1?.apps ?? [], { containerExists: (name) => answers.get(name) });
+  const inspectNetwork = options.inspectNetwork ?? ((list: string[]) => inspectNetworkContext(list, { env: options.env }));
+  const network = names.length ? await inspectNetwork(names).catch(() => null) : null;
+  const { config, report } = migrateV1(v1?.apps ?? [], { containerExists: (name) => answers.get(name), network });
 
   const valid = validateServicesConfig(config);
   if (valid.ok) {

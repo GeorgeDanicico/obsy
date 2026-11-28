@@ -26,13 +26,32 @@ export const psOutput = [
   psRow(ID.shopDb, "shop-db-1", "postgres:16", compose("shop", "db"), "5432/tcp"),
 ].join("\n");
 
-type Inspect = { Id: string; Name: string; Config: Record<string, unknown>; NetworkSettings: { Ports: Record<string, unknown> } };
-const inspect = (id: string, name: string, image: string, labels: Record<string, string>, exposed: string[], ports: Record<string, unknown>, healthcheck: unknown = null): Inspect => ({
-  Id: id,
-  Name: `/${name}`,
-  Config: { Image: image, Hostname: id.slice(0, 12), Labels: labels, ExposedPorts: Object.fromEntries(exposed.map((p) => [p, {}])), Healthcheck: healthcheck },
-  NetworkSettings: { Ports: ports },
-});
+/** Networks as `docker inspect` shows them on the VPS (Docker 29): compose adds the service name as an alias. */
+const NETWORKS: Record<string, string> = {
+  "llm-wiki-study-1": "llm-wiki_default",
+  "expense-tracker-worker": "expense-network",
+  "expense-tracker-web": "expense-network",
+  "obsy-obsy-1": "expense-network",
+  "shop-web-1": "shop_default",
+  "shop-queue-1": "shop_default",
+  "shop-db-1": "shop_default",
+};
+
+type Inspect = { Id: string; Name: string; Config: Record<string, unknown>; HostConfig: { NetworkMode: string }; NetworkSettings: { Ports: Record<string, unknown>; Networks: Record<string, unknown> } };
+const inspect = (id: string, name: string, image: string, labels: Record<string, string>, exposed: string[], ports: Record<string, unknown>, healthcheck: unknown = null): Inspect => {
+  const network = NETWORKS[name];
+  const service = labels["com.docker.compose.service"];
+  return {
+    Id: id,
+    Name: `/${name}`,
+    Config: { Image: image, Hostname: id.slice(0, 12), Labels: labels, ExposedPorts: Object.fromEntries(exposed.map((p) => [p, {}])), Healthcheck: healthcheck },
+    HostConfig: { NetworkMode: network },
+    NetworkSettings: {
+      Ports: ports,
+      Networks: { [network]: { Aliases: service ? [name, service] : null, DNSNames: [name, ...(service ? [service] : []), id.slice(0, 12)] } },
+    },
+  };
+};
 
 export const inspectOutput = JSON.stringify([
   inspect(ID.wiki, "llm-wiki-study-1", "llm-wiki-study", { "com.docker.compose.project": "llm-wiki", "com.docker.compose.service": "study" }, ["8000/tcp"], { "8000/tcp": [{ HostIp: "127.0.0.1", HostPort: "3002" }] }, {

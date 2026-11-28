@@ -7,7 +7,7 @@ import type { Service } from "@/lib/config/types";
 import { validateService, type WriteResult } from "./api";
 import { ACCENTS, ROLES, availableContainers, errorsFor, mapErrors, newCheck, toService, withName, type CheckForm, type FieldErrors, type FormValues } from "./form-model";
 
-export const HOST_HINT = "From inside the Obsy container use host.docker.internal for services published on the VPS.";
+export const HOST_HINT = "From the Obsy container: the container's name for a service on a Docker network Obsy shares; host.docker.internal only for ports published on all interfaces, not on 127.0.0.1.";
 const VALIDATE_DELAY_MS = 400;
 
 type Props = {

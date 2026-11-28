@@ -2,8 +2,10 @@ import { chmod, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promis
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { inspectOutput, OBSY_ID } from "../docker-discovery.fixtures";
+import { containerNetworkFromInspect, selfNetworks, type InspectRow, type NetworkContext } from "../docker-network";
 import { createConfigFile } from "./file-store";
-import { ensureServicesConfigAt, migrateV1, readV1Apps } from "./migrate";
+import { ensureServicesConfigAt, migrateV1, readV1Apps, UNREACHABLE_HEALTH_WARNING } from "./migrate";
 import { validateServicesConfig } from "./validate";
 
 /** /etc/obsy/apps.json from the VPS (2026-11-27). */
@@ -18,6 +20,12 @@ const vpsApps = [
 ];
 const running = new Set(["expense-tracker-web", "expense-tracker-worker", "obsy-obsy-1"]);
 const vpsDocker = (name: string) => running.has(name);
+
+/** `docker inspect` shapes of the VPS (lib/docker-discovery.fixtures.ts): Obsy, expense-tracker-* on expense-network, llm-wiki apart. */
+const rows = JSON.parse(inspectOutput) as InspectRow[];
+const containers = new Map(rows.map((row) => containerNetworkFromInspect(row)).map((c) => [c.name, c]));
+const obsyRow = rows.find((row) => row.Id === OBSY_ID);
+const vpsNetwork: NetworkContext = { self: selfNetworks(obsyRow, { hint: OBSY_ID.slice(0, 12), inContainer: true }), containers };
 
 describe("migrateV1", () => {
   it("migrates the VPS config: merges the worker, drops missing containers", () => {
@@ -48,6 +56,45 @@ describe("migrateV1", () => {
     expect(validateServicesConfig(config).ok).toBe(true);
   });
 
+  it("rewrites a loopback-published health URL to the container name on Obsy's network", () => {
+    const { config, report } = migrateV1(vpsApps, { containerExists: vpsDocker, network: vpsNetwork });
+    expect(config.services[0].checks).toEqual([{ id: "health", type: "http", url: "http://expense-tracker-web:3000/" }]);
+    expect(config.services.map((service) => service.id)).toEqual(["expense-tracker", "obsy"]);
+    expect(report.dropped).toEqual(["investment", "skoda-api", "skoda-gateway", "codex-telegram-bridge"]);
+    expect(report.warnings).toEqual(["expense-tracker: healthUrl http://host.docker.internal:3000/ rewritten to http://expense-tracker-web:3000/ (shared Docker network expense-network)"]);
+    expect(validateServicesConfig(config).ok).toBe(true);
+  });
+
+  it("keeps path and query, and leaves URLs alone that are not on the host or not the container's port", () => {
+    const apps = [
+      { id: "a", name: "A", container: "expense-tracker-web", healthUrl: "http://localhost:3000/api/health?deep=1" },
+      { id: "b", name: "B", container: "expense-tracker-worker", healthUrl: "http://host.docker.internal:3000/" },
+      { id: "c", name: "C", container: "shop-web-1", healthUrl: "https://shop.example/health" },
+    ];
+    const { config } = migrateV1(apps, { network: vpsNetwork });
+    expect(config.services.flatMap((service) => service.checks ?? []).map((check) => (check.type === "http" ? check.url : ""))).toEqual([
+      "http://expense-tracker-web:3000/api/health?deep=1",
+      // The worker publishes nothing: host port 3000 is not its port, so the URL is kept as written.
+      "http://host.docker.internal:3000/",
+      "https://shop.example/health",
+    ]);
+  });
+
+  it("drops the check of a port Obsy cannot reach (loopback-only, other network) and says why", () => {
+    const { config, report } = migrateV1([{ id: "wiki", name: "Wiki", container: "llm-wiki-study-1", port: 3002, healthUrl: "http://host.docker.internal:3002/api/health" }], { network: vpsNetwork });
+    expect(config.services).toEqual([{ id: "wiki", name: "Wiki", port: 3002, containers: [{ name: "llm-wiki-study-1", role: "web" }] }]);
+    expect(report.warnings).toHaveLength(1);
+    expect(report.warnings[0]).toContain(`wiki: ${UNREACHABLE_HEALTH_WARNING}`);
+    expect(report.warnings[0]).toMatch(/3002.*loopback/);
+  });
+
+  it("uses 127.0.0.1 when Obsy runs on the host, and keeps URLs when its networks are unknown", () => {
+    const app = [{ id: "wiki", name: "Wiki", container: "llm-wiki-study-1", healthUrl: "http://host.docker.internal:3002/api/health" }];
+    expect(migrateV1(app, { network: { self: { kind: "host" }, containers } }).config.services[0].checks).toEqual([{ id: "health", type: "http", url: "http://127.0.0.1:3002/api/health" }]);
+    expect(migrateV1(app, { network: { self: { kind: "unknown" }, containers } }).config.services[0].checks).toEqual([{ id: "health", type: "http", url: "http://host.docker.internal:3002/api/health" }]);
+    expect(migrateV1(app, { network: null }).config.services[0].checks).toEqual([{ id: "health", type: "http", url: "http://host.docker.internal:3002/api/health" }]);
+  });
+
   it("keeps entries whose existence is unknown (Docker unreachable)", () => {
     const { config, report } = migrateV1(vpsApps, { containerExists: () => undefined });
     expect(config.services.map((service) => service.id)).toEqual(["expense-tracker", "investment", "skoda-api", "skoda-gateway", "codex-telegram-bridge", "obsy"]);
@@ -55,6 +102,10 @@ describe("migrateV1", () => {
     expect(report.merged).toEqual(["expense-tracker-worker"]);
     expect(config.services[1].checks).toEqual([{ id: "health", type: "http", url: "http://host.docker.internal:8080/health" }]);
     expect(validateServicesConfig(config).ok).toBe(true);
+    // With the network known, a container Docker did not report (investment) keeps its URL as written.
+    const withNetwork = migrateV1(vpsApps, { containerExists: () => undefined, network: vpsNetwork });
+    expect(withNetwork.config.services[1].checks).toEqual([{ id: "health", type: "http", url: "http://host.docker.internal:8080/health" }]);
+    expect(withNetwork.config.services[0].checks).toEqual([{ id: "health", type: "http", url: "http://expense-tracker-web:3000/" }]);
   });
 
   it("keeps everything when no containerExists is given", () => {
@@ -145,7 +196,7 @@ describe("readV1Apps and ensureServicesConfigAt", () => {
 
     // services.json is not created, so the next start (with the file fixed) still migrates.
     const file = createConfigFile({ fileName: "services.json", validate: validateServicesConfig, defaultValue: { version: 2 as const, services: [] }, dir, watch: false });
-    await expect(ensureServicesConfigAt({ dir, save: file.save, env: { OBSY_APPS_CONFIG_PATH: broken }, log: () => {} })).rejects.toThrow();
+    await expect(ensureServicesConfigAt({ dir, save: file.save, env: { OBSY_APPS_CONFIG_PATH: broken }, inspectNetwork: async () => null, log: () => {} })).rejects.toThrow();
     await expect(readFile(path.join(dir, "services.json"), "utf8")).rejects.toThrow(/ENOENT/);
   });
 
@@ -155,7 +206,8 @@ describe("readV1Apps and ensureServicesConfigAt", () => {
     const file = createConfigFile({ fileName: "services.json", validate: validateServicesConfig, defaultValue: { version: 2 as const, services: [] }, dir, watch: false });
     const log = vi.fn();
     const containerExists = vi.fn(async (name: string) => running.has(name));
-    const options = { dir, save: file.save, env: { OBSY_APPS_CONFIG_PATH: appsPath }, containerExists, log, now: () => new Date("2026-11-27T10:00:00.000Z") };
+    const inspectNetwork = vi.fn(async () => vpsNetwork);
+    const options = { dir, save: file.save, env: { OBSY_APPS_CONFIG_PATH: appsPath }, containerExists, inspectNetwork, log, now: () => new Date("2026-11-27T10:00:00.000Z") };
 
     const result = await ensureServicesConfigAt(options);
     expect(result).toMatchObject({ created: true, source: appsPath, report: { migrated: ["expense-tracker", "obsy"], dropped: ["investment", "skoda-api", "skoda-gateway", "codex-telegram-bridge"] } });
@@ -165,6 +217,8 @@ describe("readV1Apps and ensureServicesConfigAt", () => {
 
     const written = JSON.parse(await readFile(path.join(dir, "services.json"), "utf8"));
     expect(written.services.map((service: { id: string }) => service.id)).toEqual(["expense-tracker", "obsy"]);
+    expect(written.services[0].checks).toEqual([{ id: "health", type: "http", url: "http://expense-tracker-web:3000/" }]);
+    expect(inspectNetwork).toHaveBeenCalledTimes(1);
     const report = JSON.parse(await readFile(path.join(dir, "backups", "migration-2026-11-27T10-00-00.000Z.json"), "utf8"));
     expect(report).toMatchObject({ source: appsPath, merged: ["expense-tracker-worker"] });
 
