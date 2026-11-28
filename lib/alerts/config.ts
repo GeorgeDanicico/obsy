@@ -6,12 +6,14 @@ import { sharedConfigFile, type ConfigFile, type ConfigFileStatus } from "../con
 import { parseJson } from "../config/json";
 import { tryParseDuration, type ValidationResult } from "../config/types";
 import { ID_PATTERN } from "../config/validate";
-import { DEFAULT_RULE_IDS, FIXED_THRESHOLD_RULE_IDS } from "./defaults";
+import { DEFAULT_RULE_IDS, DEFAULT_RULES, FIXED_THRESHOLD_RULE_IDS } from "./defaults";
 import { isMetricId, METRICS_BY_ID, type MetricId } from "./metrics";
 import { SEVERITIES, type Severity } from "./types";
 
 export const ALERTS_FILE = "alerts.json";
 export const DEFAULT_REPEAT = "6h";
+/** Shorter reminder intervals would re-send a critical alert every few cycles. */
+export const MIN_REPEAT_MS = 5 * 60_000;
 
 export type QuietHours = { from: string; to: string };
 
@@ -148,8 +150,13 @@ function checkSeverity(value: unknown, path: string, errors: Errors) {
   if (!SEVERITIES.includes(value as Severity)) errors.push(`${path}: must be "info", "warning" or "critical"`);
 }
 
-function checkNumber(value: unknown, path: string, errors: Errors) {
-  if (typeof value !== "number" || !Number.isFinite(value)) errors.push(`${path}: must be a number`);
+/** A threshold the metric can actually cross: never negative, at most 100 for shares in %, at most 1 for 0/1 flags. */
+function checkThreshold(value: unknown, metric: MetricId | undefined, path: string, errors: Errors) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return void errors.push(`${path}: must be a number`);
+  if (!metric) return;
+  const max = METRICS_BY_ID.get(metric)?.max;
+  if (value < 0) errors.push(`${path}: must be 0 or more`);
+  else if (max !== undefined && value > max) errors.push(`${path}: must be at most ${max} for ${metric}`);
 }
 
 function checkIso(value: unknown, path: string, errors: Errors) {
@@ -180,7 +187,11 @@ function checkChannels(value: unknown, errors: Errors) {
   rejectUnknownKeys(telegram, ["enabled", "notifyResolved", "quietHours", "repeat"], path, errors);
   checkBoolean(telegram.enabled, `${path}.enabled`, errors);
   if (telegram.notifyResolved !== undefined) checkBoolean(telegram.notifyResolved, `${path}.notifyResolved`, errors);
-  if (telegram.repeat !== undefined) checkDuration(telegram.repeat, `${path}.repeat`, errors, true);
+  if (telegram.repeat !== undefined) {
+    checkDuration(telegram.repeat, `${path}.repeat`, errors, true);
+    const ms = typeof telegram.repeat === "string" ? tryParseDuration(telegram.repeat) : undefined;
+    if (ms !== undefined && ms < MIN_REPEAT_MS) errors.push(`${path}.repeat: must be at least "5m" (or null for no reminders)`);
+  }
   if (telegram.quietHours !== undefined && telegram.quietHours !== null) {
     const quiet = telegram.quietHours;
     if (!isObject(quiet)) return void errors.push(`${path}.quietHours: must be null or { "from": "23:00", "to": "07:00" }`);
@@ -207,24 +218,26 @@ function checkCustomRule(rule: unknown, path: string, errors: Errors) {
   const hasAbove = rule.above !== undefined;
   const hasBelow = rule.below !== undefined;
   if (hasAbove === hasBelow) errors.push(`${path}: needs exactly one of "above" or "below"`);
-  if (hasAbove) checkNumber(rule.above, `${path}.above`, errors);
-  if (hasBelow) checkNumber(rule.below, `${path}.below`, errors);
+  const metric = isMetricId(rule.metric) ? rule.metric : undefined;
+  if (hasAbove) checkThreshold(rule.above, metric, `${path}.above`, errors);
+  if (hasBelow) checkThreshold(rule.below, metric, `${path}.below`, errors);
   if (rule.for !== undefined) checkDuration(rule.for, `${path}.for`, errors, true);
   checkSeverity(rule.severity, `${path}.severity`, errors);
 }
 
-function checkOverride(override: unknown, path: string, errors: Errors, ruleIds: ReadonlySet<string>) {
+function checkOverride(override: unknown, path: string, errors: Errors, ruleMetrics: ReadonlyMap<string, MetricId | undefined>) {
   if (!isObject(override)) return void errors.push(`${path}: must be an object`);
   rejectUnknownKeys(override, ["rule", "service", "enabled", "threshold", "for", "severity"], path, errors);
-  if (typeof override.rule !== "string" || !ruleIds.has(override.rule)) {
+  if (typeof override.rule !== "string" || !ruleMetrics.has(override.rule)) {
     errors.push(`${path}.rule: must be a default rule (${DEFAULT_RULE_IDS.join(", ")}) or the id of a rule in "rules"`);
   }
   if (override.service !== undefined) checkId(override.service, `${path}.service`, errors);
   if (override.enabled !== undefined) checkBoolean(override.enabled, `${path}.enabled`, errors);
   if (override.threshold !== undefined) {
-    checkNumber(override.threshold, `${path}.threshold`, errors);
     if (typeof override.rule === "string" && FIXED_THRESHOLD_RULE_IDS.includes(override.rule)) {
       errors.push(`${path}.threshold: "${override.rule}" has no threshold to change (use "enabled" or "for")`);
+    } else {
+      checkThreshold(override.threshold, typeof override.rule === "string" ? ruleMetrics.get(override.rule) : undefined, `${path}.threshold`, errors);
     }
   }
   if (override.for !== undefined) checkDuration(override.for, `${path}.for`, errors, true);
@@ -250,7 +263,7 @@ export function validateAlertsConfig(input: unknown): ValidationResult<AlertsCon
   if (input.defaults !== undefined) checkBoolean(input.defaults, "defaults", errors);
   if (input.channels !== undefined) checkChannels(input.channels, errors);
 
-  const ruleIds = new Set<string>(DEFAULT_RULE_IDS);
+  const ruleMetrics = new Map<string, MetricId | undefined>(DEFAULT_RULES.map((rule) => [rule.id, rule.parts[0].metric]));
   if (input.rules !== undefined && checkArray(input.rules, "rules", errors)) {
     const seen = new Map<string, number>();
     input.rules.forEach((rule, index) => {
@@ -260,12 +273,12 @@ export function validateAlertsConfig(input: unknown): ValidationResult<AlertsCon
         const first = seen.get(rule.id);
         if (first !== undefined) errors.push(`${path}.id: "${rule.id}" is already used by rules[${first}]`);
         else seen.set(rule.id, index);
-        ruleIds.add(rule.id);
+        if (!ruleMetrics.has(rule.id)) ruleMetrics.set(rule.id, isMetricId(rule.metric) ? rule.metric : undefined);
       }
     });
   }
   if (input.overrides !== undefined && checkArray(input.overrides, "overrides", errors)) {
-    input.overrides.forEach((override, index) => checkOverride(override, `overrides[${index}]`, errors, ruleIds));
+    input.overrides.forEach((override, index) => checkOverride(override, `overrides[${index}]`, errors, ruleMetrics));
   }
   if (input.mutes !== undefined && checkArray(input.mutes, "mutes", errors)) {
     input.mutes.forEach((mute, index) => checkMute(mute, `mutes[${index}]`, errors));

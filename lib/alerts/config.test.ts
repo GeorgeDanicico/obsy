@@ -31,6 +31,17 @@ describe("validateAlertsConfig", () => {
     expect(validateAlertsConfig({ version: 2 }).ok).toBe(true);
   });
 
+  it("rejects thresholds the metric can never cross and reminder intervals that would spam", () => {
+    expect(errorsFor((c) => (c.overrides[0].threshold = 900))).toEqual(["overrides[0].threshold: must be at most 100 for host.memory.percent"]);
+    expect(errorsFor((c) => (c.overrides[0].threshold = -5))).toEqual(["overrides[0].threshold: must be 0 or more"]);
+    expect(errorsFor((c) => (c.rules[0].above = -1))).toEqual(["rules[0].above: must be 0 or more"]);
+    expect(errorsFor((c) => c.rules.push({ id: "ram", name: "RAM", metric: "host.memory.percent", above: 150, severity: "warning" }))).toEqual(["rules[1].above: must be at most 100 for host.memory.percent"]);
+    expect(errorsFor((c) => c.overrides.push({ rule: "expense-p95", threshold: 5000 }))).toEqual([]);
+    expect(errorsFor((c) => c.rules.push({ id: "cpu", name: "CPU", metric: "container.cpu.percent", above: 250, severity: "warning" }))).toEqual([]);
+    expect(errorsFor((c) => (c.channels.telegram.repeat = "1s"))).toEqual([expect.stringMatching(/^channels\.telegram\.repeat: must be at least "5m"/)]);
+    expect(errorsFor((c) => (c.channels.telegram.repeat = "5m"))).toEqual([]);
+  });
+
   it("requires an object with version 2", () => {
     expect(validateAlertsConfig(null)).toEqual({ ok: false, errors: [expect.stringContaining("(root): must be an object")] });
     expect(errorsFor((c) => (c.version = 1))).toEqual(["version: must be 2"]);

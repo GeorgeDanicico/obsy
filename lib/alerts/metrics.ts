@@ -45,26 +45,28 @@ export type MetricDefinition = {
    * (e.g. an `above 90 %` alert resolves below 88 %), so values hovering at the threshold don't flap.
    */
   resolveMargin?: number;
+  /** The largest meaningful threshold (100 for shares in %, 1 for 0/1 flags); thresholds are never negative. */
+  max?: number;
   /** The data comes from Docker (stats, inspect or container logs): unknown while Docker is unreachable. */
   needsDocker: boolean;
   description: string;
 };
 
 export const METRICS: readonly MetricDefinition[] = [
-  { id: "host.cpu.percent", label: "Host CPU", unit: "%", scope: "host", defaultComparison: "above", defaultThreshold: 90, resolveMargin: 2, needsDocker: false, description: "CPU use of the whole host, 0–100 %." },
-  { id: "host.memory.percent", label: "Host RAM", unit: "%", scope: "host", defaultComparison: "above", defaultThreshold: 90, resolveMargin: 2, needsDocker: false, description: "Memory in use on the host." },
-  { id: "host.disk.percent", label: "Host disk", unit: "%", scope: "host", defaultComparison: "above", defaultThreshold: 85, resolveMargin: 1, needsDocker: false, description: "Disk space in use on the root file system." },
+  { id: "host.cpu.percent", max: 100, label: "Host CPU", unit: "%", scope: "host", defaultComparison: "above", defaultThreshold: 90, resolveMargin: 2, needsDocker: false, description: "CPU use of the whole host, 0–100 %." },
+  { id: "host.memory.percent", max: 100, label: "Host RAM", unit: "%", scope: "host", defaultComparison: "above", defaultThreshold: 90, resolveMargin: 2, needsDocker: false, description: "Memory in use on the host." },
+  { id: "host.disk.percent", max: 100, label: "Host disk", unit: "%", scope: "host", defaultComparison: "above", defaultThreshold: 85, resolveMargin: 1, needsDocker: false, description: "Disk space in use on the root file system." },
   { id: "host.load1", label: "Host load (1 min)", unit: "", scope: "host", defaultComparison: "above", defaultThreshold: 4, resolveMargin: 0.2, needsDocker: false, description: "1-minute load average." },
-  { id: "docker.available", label: "Docker reachable", unit: "", scope: "host", boolean: true, defaultComparison: "below", defaultThreshold: 1, needsDocker: false, description: "1 while Obsy can talk to Docker, 0 otherwise." },
-  { id: "container.running", label: "Container running", unit: "", scope: "container", boolean: true, defaultComparison: "below", defaultThreshold: 1, needsDocker: true, description: "1 while the container runs, 0 when it is stopped or missing." },
-  { id: "container.memory.percent_of_limit", label: "Container memory (of limit)", unit: "%", scope: "container", defaultComparison: "above", defaultThreshold: 90, resolveMargin: 2, needsDocker: true, description: "Memory use as a share of the container's memory limit (unknown without a limit)." },
+  { id: "docker.available", max: 1, label: "Docker reachable", unit: "", scope: "host", boolean: true, defaultComparison: "below", defaultThreshold: 1, needsDocker: false, description: "1 while Obsy can talk to Docker, 0 otherwise." },
+  { id: "container.running", max: 1, label: "Container running", unit: "", scope: "container", boolean: true, defaultComparison: "below", defaultThreshold: 1, needsDocker: true, description: "1 while the container runs, 0 when it is stopped or missing." },
+  { id: "container.memory.percent_of_limit", max: 100, label: "Container memory (of limit)", unit: "%", scope: "container", defaultComparison: "above", defaultThreshold: 90, resolveMargin: 2, needsDocker: true, description: "Memory use as a share of the container's memory limit (unknown without a limit)." },
   { id: "container.cpu.percent", label: "Container CPU", unit: "%", scope: "container", defaultComparison: "above", defaultThreshold: 90, resolveMargin: 2, needsDocker: true, description: "CPU use of the container (100 % = one core)." },
   { id: "container.restarts_10m", label: "Restarts in 10 min", unit: "", scope: "container", defaultComparison: "above", defaultThreshold: 2, needsDocker: true, description: "How often the container restarted in the last 10 minutes." },
-  { id: "check.ok", label: "Check passing", unit: "", scope: "check", boolean: true, defaultComparison: "below", defaultThreshold: 1, needsDocker: false, description: "1 when the latest run of the check passed, 0 when it failed." },
+  { id: "check.ok", max: 1, label: "Check passing", unit: "", scope: "check", boolean: true, defaultComparison: "below", defaultThreshold: 1, needsDocker: false, description: "1 when the latest run of the check passed, 0 when it failed." },
   { id: "check.consecutive_failures", label: "Check failures in a row", unit: "", scope: "check", defaultComparison: "above", defaultThreshold: 1, needsDocker: false, description: "Failed runs of the check in a row." },
   { id: "check.latency_ms", label: "Response time", unit: "ms", scope: "check", defaultComparison: "above", defaultThreshold: 2000, resolveMargin: 100, needsDocker: false, description: "Response time of the latest run of the check." },
   { id: "check.tls_days_left", label: "TLS certificate days left", unit: "days", scope: "check", defaultComparison: "below", defaultThreshold: 14, needsDocker: false, description: "Days until the https certificate expires." },
-  { id: "service.error_rate", label: "Error rate (5xx)", unit: "%", scope: "service", defaultComparison: "above", defaultThreshold: 5, resolveMargin: 1, needsDocker: true, description: "Share of requests answered with 5xx over the last 15 minutes (needs at least 20 requests)." },
+  { id: "service.error_rate", max: 100, label: "Error rate (5xx)", unit: "%", scope: "service", defaultComparison: "above", defaultThreshold: 5, resolveMargin: 1, needsDocker: true, description: "Share of requests answered with 5xx over the last 15 minutes (needs at least 20 requests)." },
   { id: "service.p95_ms", label: "p95 response time", unit: "ms", scope: "service", defaultComparison: "above", defaultThreshold: 1000, resolveMargin: 50, needsDocker: true, description: "95th percentile request duration from the logs, last 15 minutes." },
   { id: "service.heartbeat_age_s", label: "Heartbeat age", unit: "s", scope: "service", defaultComparison: "above", defaultThreshold: 90, needsDocker: true, description: "Seconds since the worker's last `tick` log line." },
 ];
