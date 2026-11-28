@@ -124,7 +124,8 @@ describe("buildStatus", () => {
     expect(et.uptime.h24).toBeGreaterThan(70);
     expect(et.uptime.h24).toBeLessThan(80);
     expect(obsy.uptimeBars).toHaveLength(90);
-    expect(obsy.uptimeBars.at(-1)).toEqual({ day: "2026-11-28", percent: 100 });
+    // From container samples: no check counts, so the tooltip must not claim "no failed checks".
+    expect(obsy.uptimeBars.at(-1)).toEqual({ day: "2026-11-28", percent: 100, total: 0, ok: 0 });
     expect(obsy.uptimeBars[0].percent).toBeNull();
     expect(obsy.responseTime24h).toEqual([]);
   });
@@ -140,6 +141,8 @@ describe("buildStatus", () => {
     expect(et.checks.map((c) => [c.id, c.ok, c.status])).toEqual([["home", true, "up"]]);
     // Bars are per service, so the lingering result of a removed check still counts there.
     expect(et.uptimeBars.at(-1)?.percent).toBeGreaterThan(0);
+    // The day's check counts reach the tooltip (one failed "home" check, one failed removed check).
+    expect(et.uptimeBars.at(-1)).toMatchObject({ total: 11, ok: 9 });
     expect(et.responseTime24h.length).toBeGreaterThan(0);
     expect(et.responseTime24h[0].avgLatencyMs).not.toBeNull();
   });

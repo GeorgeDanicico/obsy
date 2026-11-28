@@ -46,7 +46,8 @@ export type CheckStatus = {
 };
 
 export type UptimeSummary = { h24: number | null; d7: number | null; d30: number | null };
-export type UptimeBar = { day: string; percent: number | null };
+/** One UTC day. `total`/`ok` count check results; both 0 when the day's percent comes from container samples (or there is no data). */
+export type UptimeBar = { day: string; percent: number | null; total: number; ok: number };
 
 export type ServiceLogSummary = {
   reqPerMin: number | null;

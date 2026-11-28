@@ -89,9 +89,13 @@ export function serviceUptimeBars(store: Store | null, service: Service, contain
   const first = Math.floor(now / DAY_MS) * DAY_MS - (BAR_DAYS - 1) * DAY_MS;
   const days = Array.from({ length: BAR_DAYS }, (_, i) => dayKey(first + i * DAY_MS));
   const bars = new Map<string, number | null>(days.map((d) => [d, null]));
+  const counts = new Map<string, { total: number; ok: number }>();
   if (store) {
     if (service.checks?.length) {
-      for (const bar of safely([], () => store.queryUptimeBars({ serviceId: service.id, days: BAR_DAYS, now }))) bars.set(bar.day, bar.percent);
+      for (const bar of safely([], () => store.queryUptimeBars({ serviceId: service.id, days: BAR_DAYS, now }))) {
+        bars.set(bar.day, bar.percent);
+        if (bar.percent !== null) counts.set(bar.day, { total: bar.total, ok: bar.ok });
+      }
     }
     if (containers.length && [...bars.values()].some((v) => v === null)) {
       const perContainer = containers.map((c) => safely<HistoryPoint[]>([], () => store.queryContainerHistory({ container: c, from: first, to: now, points: BAR_DAYS, now })));
@@ -105,7 +109,7 @@ export function serviceUptimeBars(store: Store | null, service: Service, contain
       }
     }
   }
-  return days.map((day) => ({ day, percent: bars.get(day) ?? null }));
+  return days.map((day) => ({ day, percent: bars.get(day) ?? null, total: counts.get(day)?.total ?? 0, ok: counts.get(day)?.ok ?? 0 }));
 }
 
 function summarizeCollector(status: CollectorStatus): CollectorSummary {

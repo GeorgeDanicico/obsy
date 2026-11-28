@@ -5,6 +5,7 @@ import { useState, type KeyboardEvent } from "react";
 import { formatUptime, uptimeTone } from "./helpers";
 import { useElementWidth } from "./use-element-width";
 
+/** `day` is the start of a UTC day (ms); `total`/`ok` count checks (0 when the percent has another source). */
 export type UptimeDay = { day: number; total: number; ok: number; percent: number | null };
 export type UptimeBarsProps = {
   bars: UptimeDay[];
@@ -16,7 +17,8 @@ export type UptimeBarsProps = {
   height?: number;
 };
 
-const fmtDate = (ts: number) => new Date(ts).toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric" });
+// Bars are UTC days: format them in UTC, or east of UTC+12 / west of UTC-12 the label shows the wrong date.
+const fmtDate = (ts: number) => new Date(ts).toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
 
 export function UptimeBars({ bars, count = 90, compactBelow = 420, compactCount = 30, height = 28 }: UptimeBarsProps) {
   const [ref, width] = useElementWidth<HTMLDivElement>();
@@ -46,9 +48,9 @@ export function UptimeBars({ bars, count = 90, compactBelow = 420, compactCount 
       {cur ? <div className="ch-tooltip ch-bar-tip" role="status" style={{ left: `${Math.min(86, Math.max(14, pos * 100))}%` }}>
         <strong>{fmtDate(cur.day)}</strong>
         <span><i className={`ch-tone-${uptimeTone(cur.percent)}`} /><b>{cur.percent == null ? "No data" : formatUptime(cur.percent)}</b></span>
-        {cur.percent != null ? <small>{failed === 0 ? "No failed checks" : `${failed} of ${cur.total} checks failed`}</small> : null}
+        {cur.percent != null && cur.total > 0 ? <small>{failed === 0 ? "No failed checks" : `${failed} of ${cur.total} checks failed`}</small> : null}
       </div> : null}
     </div>
-    <div className="ch-bars-axis"><span>{days} days ago</span><span>Today</span></div>
+    <div className="ch-bars-axis"><span>{days > 1 ? `${days - 1} days ago` : "Today"}</span><span>Today</span></div>
   </div>;
 }

@@ -5,7 +5,7 @@ import { formatBytes, formatPercent } from "../format";
 import { Sparkline } from "../sparkline";
 
 export function toUptimeDays(bars: ServiceReport["uptimeBars"]): UptimeDay[] {
-  return bars.map((b) => ({ day: Date.parse(`${b.day}T12:00:00Z`), total: 0, ok: 0, percent: b.percent }));
+  return bars.map((b) => ({ day: Date.parse(`${b.day}T00:00:00Z`), total: b.total, ok: b.ok, percent: b.percent }));
 }
 
 /** CPU (sum, %) and memory (sum, bytes) of a service's containers right now; null when none report. */
