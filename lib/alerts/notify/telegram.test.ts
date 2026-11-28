@@ -127,7 +127,7 @@ describe("TelegramNotifier", () => {
       await notifier.deliver([n({ severity: "critical", ruleId: "c" })]);
       expect(f).toHaveBeenCalledTimes(1);
       expect(bodies(f)[0].text).toContain("CRITICAL");
-      expect(timers[0].ms).toBe(3_600_000);
+      expect(timers[0].ms).toBe(30 * 60_000); // re-checked every 30 min until the window ends
     });
 
     it("sends one summary at the end of the window (timer) and drops resolved ones into one line", async () => {
@@ -166,6 +166,26 @@ describe("TelegramNotifier", () => {
       const { notifier } = make(okFetch(), { channel: quiet });
       await notifier.deliver(Array.from({ length: 150 }, (_, i) => n({ target: `t${i}` })));
       expect(notifier.status().heldCount).toBe(100);
+    });
+
+    it("ends on time on the night Europe/Berlin springs forward (the timer is re-armed, never slept through)", async () => {
+      const f = okFetch();
+      let now = Date.parse("2027-03-27T22:00:00Z"); // 23:00 CET; at 02:00 the clocks jump to 03:00 CEST
+      const { notifier, timers } = make(f, {
+        env: { ...env, OBSY_TIMEZONE: "Europe/Berlin" },
+        channel: settings({ quietHours: { from: "23:00", to: "07:00" } }),
+        now: () => now,
+      });
+      await notifier.deliver([n()]);
+      // Follow the timers the notifier arms; the summary must go out at 07:00 CEST = 05:00Z, not an hour late.
+      for (let i = 0; i < 20 && f.mock.calls.length === 0; i += 1) {
+        const timer = timers[timers.length - 1];
+        now += timer.ms;
+        timer.fn();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+      expect(f).toHaveBeenCalledTimes(1);
+      expect(new Date(now).toISOString()).toBe("2027-03-28T05:00:00.000Z");
     });
 
     it("wraps around midnight (23:00-07:00)", async () => {

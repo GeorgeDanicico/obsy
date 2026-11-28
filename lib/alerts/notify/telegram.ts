@@ -11,6 +11,11 @@ export const REQUEST_TIMEOUT_MS = 10_000;
 /** A longer `retry_after` than this is not waited for in-process: the error surfaces and the queue retries later. */
 export const MAX_RETRY_AFTER_S = 60;
 export const MAX_HELD = 100;
+/**
+ * The end-of-quiet-hours timer wakes at least this often and re-checks the wall clock: a delay computed from
+ * wall-clock minutes is an hour off across a DST change (spring forward: the summary would come an hour late).
+ */
+export const MAX_TIMER_MS = 30 * 60_000;
 
 export type TelegramStatus = {
   configured: boolean;
@@ -200,7 +205,7 @@ export class TelegramNotifier implements Notifier {
     const nowMs = this.now();
     const minutesLeft = (window.to - minutesOfDay(nowMs, this.env.OBSY_TIMEZONE) + 1440) % 1440 || 1440;
     const secondsIntoMinute = Math.floor(nowMs / 1000) % 60;
-    const delay = Math.max(1000, minutesLeft * 60_000 - secondsIntoMinute * 1000);
+    const delay = Math.min(MAX_TIMER_MS, Math.max(1000, minutesLeft * 60_000 - secondsIntoMinute * 1000));
     this.timer = this.setTimer(() => {
       this.timer = null;
       void this.onTimer();
