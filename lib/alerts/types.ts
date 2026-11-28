@@ -41,6 +41,8 @@ export type AlertNotification = {
   durationMs: number;
   /** The `alert_events` row id. */
   eventId: string;
+  /** Set on events raised through `POST /api/alerts/events` by an AI agent (shown with a 🤖 prefix). */
+  source?: "ai";
   /** App path to open, e.g. `/services/expense-tracker` or `/host`. Prefix it with the public URL. */
   link: string;
 };

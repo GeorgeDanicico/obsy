@@ -1,3 +1,5 @@
+import { createHash, timingSafeEqual } from "node:crypto";
+
 import { NextResponse } from "next/server";
 
 /**
@@ -21,6 +23,10 @@ export function ownerLogin(env: Record<string, string | undefined> = process.env
 }
 
 export function checkWriteAccess(request: Request, action: string, env: Record<string, string | undefined> = process.env): WriteGuardResult {
+  // A bearer token (OBSY_API_TOKEN / OBSY_AI_TOKEN) never authorizes a change through this guard.
+  if (request.headers.has("authorization")) {
+    return { ok: false, response: NextResponse.json({ error: "API tokens are read-only" }, { status: 403 }) };
+  }
   if (request.headers.get(ACTION_HEADER) !== action) {
     return { ok: false, response: NextResponse.json({ error: `Missing ${ACTION_HEADER}: ${action} header` }, { status: 400 }) };
   }
@@ -36,4 +42,35 @@ export function checkWriteAccess(request: Request, action: string, env: Record<s
 /** For the Settings page: whether write actions are restricted, without revealing the login. */
 export function writeAccessStatus(env: Record<string, string | undefined> = process.env) {
   return { ownerRestricted: ownerLogin(env) !== null };
+}
+
+function safeEqual(a: string, b: string): boolean {
+  // Hash first so the comparison is constant-time regardless of length.
+  return timingSafeEqual(createHash("sha256").update(a).digest(), createHash("sha256").update(b).digest());
+}
+
+/** The token of an `Authorization: Bearer <token>` header, or null. */
+export function bearerToken(request: Request): string | null {
+  const match = /^Bearer\s+(\S+)$/i.exec(request.headers.get("authorization")?.trim() ?? "");
+  return match ? match[1] : null;
+}
+
+/** True when the request's bearer token equals `expected` (constant-time); false when either is missing. */
+export function bearerMatches(request: Request, expected: string | undefined): boolean {
+  const token = bearerToken(request);
+  const wanted = expected?.trim();
+  return token !== null && !!wanted && safeEqual(token, wanted);
+}
+
+/**
+ * Guard for the GET read endpoints. Without an `Authorization` header the request is a browser over Tailscale and
+ * passes, as before. With one, and OBSY_API_TOKEN set, it must be `Bearer <OBSY_API_TOKEN>` (else 401).
+ * The OBSY_AI_TOKEN is not a read token.
+ */
+export function checkReadAccess(request: Request, env: Record<string, string | undefined> = process.env): { ok: true } | { ok: false; response: NextResponse } {
+  if (!request.headers.has("authorization")) return { ok: true };
+  const expected = env.OBSY_API_TOKEN?.trim();
+  if (!expected) return { ok: true };
+  if (bearerMatches(request, expected)) return { ok: true };
+  return { ok: false, response: NextResponse.json({ error: "Invalid API token" }, { status: 401, headers: { "WWW-Authenticate": "Bearer" } }) };
 }

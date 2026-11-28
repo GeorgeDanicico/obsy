@@ -1,3 +1,4 @@
+import { checkReadAccess } from "@/lib/auth";
 import { NextResponse } from "next/server";
 import { buildHistory, defaultStatusDeps, parseHistoryParams } from "@/lib/status";
 
@@ -7,6 +8,8 @@ export const runtime = "nodejs";
 const headers = { "Cache-Control": "no-store" };
 
 export async function GET(request: Request) {
+  const access = checkReadAccess(request);
+  if (!access.ok) return access.response;
   const deps = defaultStatusDeps();
   const parsed = parseHistoryParams(new URL(request.url).searchParams, deps.now());
   if (!parsed.ok) return NextResponse.json({ error: parsed.error }, { status: 400, headers });

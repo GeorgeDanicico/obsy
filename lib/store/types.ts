@@ -141,7 +141,7 @@ export type Store = {
   deleteAlertState(ruleId: string, target: string): void;
   insertAlertEvent(e: AlertEvent): void;
   resolveAlertEvent(id: string, resolvedAt: number): void;
-  listAlertEvents(q?: { limit?: number; serviceId?: string; state?: string }): AlertEvent[];
+  listAlertEvents(q?: { limit?: number; serviceId?: string; state?: string; source?: string }): AlertEvent[];
 
   dbStats(): DbStats;
 };

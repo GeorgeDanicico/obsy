@@ -51,6 +51,7 @@ export function minutesOfDay(ms: number, timezone?: string): number {
 const SEVERITY_ICON: Record<Severity, string> = { critical: "🔴", warning: "🟠", info: "🔵" };
 
 function title(n: AlertNotification): string {
+  if (n.source === "ai") return `🤖 ${n.ruleName}`;
   if (n.ruleId === "service-down" && n.serviceName) return n.kind === "resolved" ? `${n.targetLabel} is back up` : `${n.targetLabel} is down`;
   return `${n.targetLabel}: ${n.ruleName}`;
 }

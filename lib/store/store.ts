@@ -453,6 +453,10 @@ function createStore(db: DatabaseSync, filePath: string, inMemory: boolean): Sto
         params.state = q.state;
         where.push("state = :state");
       }
+      if (q.source) {
+        params.source = q.source;
+        where.push("source = :source");
+      }
       if (q.serviceId) {
         // target is the service id itself or "<serviceId>:<detail>" / "<serviceId>/<detail>"
         const esc = q.serviceId.replace(/[\\%_]/g, (m) => `\\${m}`);

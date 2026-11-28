@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { checkWriteAccess, writeAccessStatus } from "./auth";
+import { checkReadAccess, checkWriteAccess, writeAccessStatus } from "./auth";
 
 function request(headers: Record<string, string>) {
   return new Request("http://127.0.0.1/api/x", { method: "POST", headers });
@@ -32,5 +32,35 @@ describe("checkWriteAccess", () => {
   it("reports whether writes are restricted", () => {
     expect(writeAccessStatus({})).toEqual({ ownerRestricted: false });
     expect(writeAccessStatus({ OBSY_OWNER_LOGIN: " x " })).toEqual({ ownerRestricted: true });
+  });
+});
+
+describe("checkReadAccess", () => {
+  const get = (headers: Record<string, string> = {}) => new Request("http://127.0.0.1/api/status", { headers });
+  const code = (r: ReturnType<typeof checkReadAccess>) => (r.ok ? 200 : r.response.status);
+
+  it("lets everything through when no token is configured, even with an Authorization header", () => {
+    expect(code(checkReadAccess(get(), {}))).toBe(200);
+    expect(code(checkReadAccess(get({ authorization: "Bearer whatever" }), {}))).toBe(200);
+  });
+  it("lets header-less requests through when a token is configured (browser over Tailscale)", () => {
+    expect(code(checkReadAccess(get(), { OBSY_API_TOKEN: "tok" }))).toBe(200);
+  });
+  it("accepts the right token and rejects wrong, malformed and AI tokens with 401", () => {
+    const env = { OBSY_API_TOKEN: "tok", OBSY_AI_TOKEN: "ai" };
+    expect(code(checkReadAccess(get({ authorization: "Bearer tok" }), env))).toBe(200);
+    expect(code(checkReadAccess(get({ authorization: "bearer tok" }), env))).toBe(200);
+    expect(code(checkReadAccess(get({ authorization: "Bearer nope" }), env))).toBe(401);
+    expect(code(checkReadAccess(get({ authorization: "Bearer toks" }), env))).toBe(401);
+    expect(code(checkReadAccess(get({ authorization: "tok" }), env))).toBe(401);
+    expect(code(checkReadAccess(get({ authorization: "Bearer ai" }), env))).toBe(401);
+  });
+  it("a bearer token never authorizes a write: 403, even with the right action header and token", () => {
+    const result = checkWriteAccess(new Request("http://127.0.0.1/api/x", { method: "POST", headers: { "x-obsy-action": "restart", authorization: "Bearer tok" } }), "restart", { OBSY_API_TOKEN: "tok" });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.response.status).toBe(403);
+      expect(result.response.json()).resolves.toEqual({ error: "API tokens are read-only" });
+    }
   });
 });
