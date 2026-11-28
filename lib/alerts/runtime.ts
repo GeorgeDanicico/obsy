@@ -8,6 +8,7 @@ import { getStore } from "../store/store";
 import { getAlertsConfig, getAlertsConfigStatus, type AlertsConfig } from "./config";
 import { createAlertEngine, type AlertEngine, type EngineStatus } from "./engine";
 import { LogNotifier } from "./notify/log";
+import { TelegramNotifier } from "./notify/telegram";
 import { createNotificationQueue } from "./queue";
 import type { Notifier } from "./types";
 
@@ -15,21 +16,25 @@ export type AlertRuntime = Omit<AlertEngine, "status"> & {
   /** Subscribes to the collector (idempotent). */
   start(collector?: Collector): void;
   stop(): void;
-  /** Replaces the notifiers (T12 adds Telegram here). */
+  /** Replaces the notifiers (default: log + Telegram). */
   setNotifiers(notifiers: readonly Notifier[]): void;
+  /** The Telegram notifier, for the Settings page (status, verify). */
+  telegram: TelegramNotifier;
   status(): EngineStatus & { started: boolean; config: ReturnType<typeof getAlertsConfigStatus> };
 };
 
 const globalForAlerts = globalThis as typeof globalThis & { __obsyAlertEngine?: AlertRuntime };
 
 function createRuntime(): AlertRuntime {
-  const queue = createNotificationQueue({ notifiers: [new LogNotifier()] });
+  const telegram = new TelegramNotifier();
+  const queue = createNotificationQueue({ notifiers: [new LogNotifier(), telegram] });
   const engine = createAlertEngine({ queue, openStore: () => getStore(path.join(configDir(), "obsy.db")) });
   let unsubscribe: (() => void) | null = null;
   let lastConfig: AlertsConfig | null = null;
 
   return {
     ...engine,
+    telegram,
     start(collector = getCollector()) {
       if (unsubscribe) return;
       engine.load();

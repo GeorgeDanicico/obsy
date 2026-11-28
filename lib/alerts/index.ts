@@ -23,6 +23,9 @@ export type { AlertEngine, AlertEngineDeps, AlertStore, ActiveAlert, RuleView, I
 export { createNotificationQueue, GROUP_WINDOW_MS, RETRY_DELAYS_MS } from "./queue";
 export type { NotificationQueue, DeliveryResult, QueueStatus } from "./queue";
 export { LogNotifier, formatNotificationLine } from "./notify/log";
+export { TelegramNotifier } from "./notify/telegram";
+export type { TelegramStatus } from "./notify/telegram";
+export { formatBatch, formatQuietSummary } from "./notify/format";
 export { getAlertEngine, startAlertEngine } from "./runtime";
 export type { AlertRuntime } from "./runtime";
 export type { CheckResultFeed, CheckResultFeedEntry } from "../collector/snapshot";
