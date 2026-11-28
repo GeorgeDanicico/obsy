@@ -72,7 +72,8 @@ function RuleRow({ body, row, onChanged }: { body: AlertsBody; row: Row; onChang
   async function save() {
     const next = {
       threshold: canEditThreshold ? thresholdError(threshold, metric) ?? undefined : undefined,
-      duration: durationError(duration, row.custom) ?? undefined,
+      // Empty: a custom rule fires immediately; a default rule goes back to its default (immediately for host disk, restarts, TLS…).
+      duration: durationError(duration, true) ?? undefined,
     };
     if (next.threshold || next.duration) return setErrors(next);
     let ok: boolean;
@@ -82,7 +83,7 @@ function RuleRow({ body, row, onChanged }: { body: AlertsBody; row: Row; onChang
       const value = canEditThreshold ? Number(threshold) : (stored.above ?? stored.below)!;
       ok = await send(write("/api/alerts/rules", "POST", "alerts-rule", { ...stored, ...(stored.above !== undefined ? { above: value } : { below: value }), for: duration.trim() || null }));
     } else {
-      ok = await send(overrideCall({ ...(canEditThreshold ? { threshold: Number(threshold) } : {}), for: duration.trim() }));
+      ok = await send(overrideCall({ ...(canEditThreshold ? { threshold: Number(threshold) } : {}), for: duration.trim() || null }));
     }
     if (ok) setEditing(false);
   }
@@ -110,7 +111,7 @@ function RuleRow({ body, row, onChanged }: { body: AlertsBody; row: Row; onChang
         <input aria-invalid={Boolean(errors.threshold)} inputMode="decimal" onChange={(event) => setThreshold(event.target.value)} value={threshold} />
         {errors.threshold ? <em>{errors.threshold}</em> : null}</label> : null}
       <label className="al-field"><span>For</span>
-        <input aria-invalid={Boolean(errors.duration)} onChange={(event) => setDuration(event.target.value)} placeholder={row.custom ? "immediately" : "5m"} value={duration} />
+        <input aria-invalid={Boolean(errors.duration)} onChange={(event) => setDuration(event.target.value)} placeholder={row.custom ? "immediately" : "default"} value={duration} />
         {errors.duration ? <em>{errors.duration}</em> : null}</label>
       <div className="al-edit-buttons"><button className="outline-button" disabled={busy} type="submit">Save</button><button className="text-button" onClick={() => { setEditing(false); setErrors({}); }} type="button">Cancel</button></div>
     </form> : null}
