@@ -360,6 +360,50 @@ describe("check runner results", () => {
   });
 });
 
+describe("check runner failure streaks across restarts and edits", () => {
+  it("a restarted runner continues a current failure streak from obsy.db, but not a stale one", async () => {
+    const store = openStore(":memory:");
+    const first = harness({ store, runHttp: async () => bad() });
+    first.runner.sync(configOf([httpCheck("http://x/", { interval: "60s" })]));
+    await first.runner.runNow("svc", "home");
+    await first.runner.runNow("svc", "home");
+    expect(first.runner.feed().get("svc:home")?.consecutiveFailures).toBe(2);
+
+    // Obsy restarts a minute later: the check still fails, so the streak goes on (3), and Service down stays firing.
+    vi.setSystemTime(T0 + 60_000);
+    const second = createCheckRunner({ runHttp: (async () => bad()) as never, getStore: () => store, log: () => {} });
+    second.sync(configOf([httpCheck("http://x/", { interval: "60s" })]));
+    await second.runNow("svc", "home");
+    expect(second.feed().get("svc:home")?.consecutiveFailures).toBe(3);
+
+    // A streak that ended long ago (Obsy was off for an hour) starts again from 1.
+    vi.setSystemTime(T0 + 60 * 60_000);
+    const third = createCheckRunner({ runHttp: (async () => bad()) as never, getStore: () => store, log: () => {} });
+    third.sync(configOf([httpCheck("http://x/", { interval: "60s" })]));
+    await third.runNow("svc", "home");
+    expect(third.feed().get("svc:home")?.consecutiveFailures).toBe(1);
+
+    // An ok row ends the streak.
+    store.insertCheckResult({ ts: T0 + 60 * 60_000 + 1, serviceId: "svc", checkId: "home", ok: true, latencyMs: 1 });
+    vi.setSystemTime(T0 + 61 * 60_000);
+    const fourth = createCheckRunner({ runHttp: (async () => bad()) as never, getStore: () => store, log: () => {} });
+    fourth.sync(configOf([httpCheck("http://x/", { interval: "60s" })]));
+    await fourth.runNow("svc", "home");
+    expect(fourth.feed().get("svc:home")?.consecutiveFailures).toBe(1);
+    store.close();
+  });
+
+  it("editing a failing check keeps its streak", async () => {
+    const { runner } = harness({ runHttp: async () => bad() });
+    runner.sync(configOf([httpCheck("http://x/", { interval: "60s" })]));
+    await runner.runNow("svc", "home");
+    await runner.runNow("svc", "home");
+    runner.sync(configOf([httpCheck("http://x/", { interval: "30s", timeout: "3s" })]));
+    await runner.runNow("svc", "home");
+    expect(runner.feed().get("svc:home")?.consecutiveFailures).toBe(3);
+  });
+});
+
 describe("TLS expiry", () => {
   const day = 86_400_000;
 

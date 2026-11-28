@@ -12,6 +12,9 @@ export const TLS_REFRESH_MS = 6 * 60 * 60_000;
 /** A check added while the runner is already going first runs within this long. */
 export const ADDED_CHECK_JITTER_MS = 5_000;
 const PENDING_WRITES_MAX = 500;
+/** How far back a restarted runner looks in obsy.db to pick up a failure streak (see `seedStreak`). */
+const STREAK_LOOKBACK_MS = 24 * 60 * 60_000;
+const STREAK_MAX_ROWS = 1000;
 
 export type RunnerTimers = {
   setTimeout: (fn: () => void, ms: number) => unknown;
@@ -51,6 +54,8 @@ type Entry = {
   running: boolean;
   removed: boolean;
   consecutiveFailures: number;
+  /** False until the failure streak was picked up from obsy.db (or found not to be needed). */
+  seeded: boolean;
   result?: CheckResultFeedEntry;
 };
 
@@ -119,7 +124,29 @@ export function createCheckRunner(deps: CheckRunnerDeps = {}) {
     }
   }
 
+  /**
+   * The failure streak stored before this process started, so a restart does not reset it: a still-failing check
+   * would otherwise read "1 failure" (not above the Service down threshold) and resolve, then re-fire, the alert
+   * the engine restored from alert_state. Only a streak that is still current counts (latest row within two intervals).
+   */
+  function seedStreak(entry: Entry, at: number): number {
+    const store = getStore();
+    if (!store) return 0;
+    try {
+      const rows = store.queryRecentCheckOutcomes({ serviceId: entry.serviceId, checkId: entry.check.id, since: at - STREAK_LOOKBACK_MS, limit: STREAK_MAX_ROWS });
+      if (!rows.length || at - rows[0].ts > 2 * entry.intervalMs + 60_000) return 0;
+      const okIndex = rows.findIndex((row) => row.ok);
+      return okIndex < 0 ? rows.length : okIndex;
+    } catch {
+      return 0;
+    }
+  }
+
   function record(entry: Entry, at: number, outcome: CheckOutcome, tlsDaysLeft: number | null) {
+    if (!entry.seeded) {
+      entry.seeded = true;
+      if (!outcome.ok) entry.consecutiveFailures = seedStreak(entry, at);
+    }
     entry.consecutiveFailures = outcome.ok ? 0 : entry.consecutiveFailures + 1;
     entry.result = {
       serviceId: entry.serviceId,
@@ -246,6 +273,8 @@ export function createCheckRunner(deps: CheckRunnerDeps = {}) {
         const checkSignature = JSON.stringify(check);
         const existing = entries.get(key);
         if (existing && existing.signature === checkSignature) continue;
+        // An edited check keeps its failure streak, so editing a failing check does not resolve and re-fire its alert.
+        const carried = existing ? { consecutiveFailures: existing.consecutiveFailures, seeded: existing.seeded } : { consecutiveFailures: 0, seeded: false };
         if (existing) drop(existing);
         let intervalMs: number;
         try {
@@ -254,7 +283,7 @@ export function createCheckRunner(deps: CheckRunnerDeps = {}) {
           log(`check ${key} skipped: ${messageOf(error)}`);
           continue;
         }
-        const entry: Entry = { key, serviceId, check, signature: checkSignature, intervalMs, handle: undefined, running: false, removed: false, consecutiveFailures: 0 };
+        const entry: Entry = { key, serviceId, check, signature: checkSignature, intervalMs, handle: undefined, running: false, removed: false, ...carried };
         entries.set(key, entry);
         if (started) schedule(entry, Math.floor(random() * Math.min(intervalMs, ADDED_CHECK_JITTER_MS)));
       }

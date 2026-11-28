@@ -133,6 +133,8 @@ export type Store = {
   queryUptime(q: { serviceId: string; checkId?: string; from: number; to: number }): Uptime;
   queryUptimeBars(q: { serviceId: string; days?: number; now?: number }): UptimeDay[];
   queryLatestCheckResults(serviceId: string): CheckResultRow[];
+  /** The newest results of one check since `since`, newest first (at most `limit`). */
+  queryRecentCheckOutcomes(q: { serviceId: string; checkId: string; since: number; limit: number }): { ts: number; ok: boolean }[];
 
   upsertAlertState(s: AlertStateRow): void;
   getAlertStates(): AlertStateRow[];
