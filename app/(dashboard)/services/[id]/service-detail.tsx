@@ -87,7 +87,7 @@ export function ServiceDetail({ id }: { id: string }) {
   return <>
     <div className="page-heading"><div><p className="eyebrow"><Link href="/services">Services</Link></p><h1 className="svc-title"><StatusDot pulse size={13} status={service.status} />{service.name}</h1>
       <div className="svc-badges">{([["24 h", service.uptime.h24], ["7 d", service.uptime.d7], ["30 d", service.uptime.d30]] as const).map(([l, v]) => <span key={l}><small>{l}</small><UptimeBadge percent={v} /></span>)}{service.uptimeSource ? <small className="text-muted">measured by {service.uptimeSource}</small> : null}</div></div>
-      <div className="heading-actions"><RangePicker onChange={setRange} value={range} /></div></div>
+      <div className="heading-actions"><Link className="outline-button" href={`/services/${encodeURIComponent(id)}/edit`}><Icon name="settings" size={15} />Edit</Link><RangePicker onChange={setRange} value={range} /></div></div>
     {history.error ? <div className="error-banner"><Icon name="alert" size={16} />{history.error}</div> : null}
 
     <div className="chart-grid">
