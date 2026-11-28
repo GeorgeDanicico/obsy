@@ -285,7 +285,8 @@ export function createCollector(deps: CollectorDeps = {}) {
       startedAt = now();
       scheduler.start();
       ensureStore();
-      void scheduler.run("snapshot");
+      // Maintenance also runs once at start, so retention holds even when the process never lives a full hour.
+      void scheduler.run("snapshot").then(() => scheduler.run("maintenance"));
     },
     stop() {
       scheduler.stop();

@@ -230,13 +230,16 @@ describe("collector history", () => {
     collector.stop();
   });
 
-  it("runs maintenance hourly", async () => {
+  it("runs maintenance after the first snapshot and then hourly", async () => {
     const store = memoryStore();
     const runMaintenance = vi.spyOn(store, "runMaintenance");
     const { collector } = setup({ openStore: () => store });
     collector.start();
-    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    // Retention must not depend on the process living a full hour (restarts, deploys, OOM kills).
+    await vi.advanceTimersByTimeAsync(1_000);
     expect(runMaintenance).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    expect(runMaintenance).toHaveBeenCalledTimes(2);
     collector.stop();
   });
 });
