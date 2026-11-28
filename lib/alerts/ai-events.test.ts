@@ -135,6 +135,23 @@ describe("POST /api/alerts/events", () => {
     expect(pushed[1]).toMatchObject({ kind: "resolved", serviceId });
   });
 
+  it("resolve without serviceId takes the host event, not a newer service event with the same dedupeKey", async () => {
+    const host = await (await post({ ...valid, dedupeKey: "disk" })).json();
+    clock += 1000;
+    const svc = await (await post({ ...valid, dedupeKey: "disk", serviceId })).json();
+    expect(await (await post({ resolve: true, dedupeKey: "disk" })).json()).toMatchObject({ id: host.id, target: "host:ai:disk" });
+    expect(store.listAlertEvents({ state: "firing" }).map((e) => e.id)).toEqual([svc.id]);
+  });
+
+  it("resolve without serviceId is refused when several services have that dedupeKey open", async () => {
+    const other = testConfig.services[1].id;
+    await post({ ...valid, dedupeKey: "k", serviceId });
+    await post({ ...valid, dedupeKey: "k", serviceId: other });
+    expect((await post({ resolve: true, dedupeKey: "k" })).status).toBe(409);
+    expect(store.listAlertEvents({ state: "firing" })).toHaveLength(2);
+    expect((await post({ resolve: true, dedupeKey: "k", serviceId: other })).status).toBe(200);
+  });
+
   it("allows 10 events per hour, then 429 with Retry-After; dedupes and resolves do not count; the window slides", async () => {
     for (let i = 0; i < AI_RATE_LIMIT; i += 1) {
       clock = T0 + i * 1000;

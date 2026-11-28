@@ -179,7 +179,7 @@ Body fields:
 Behaviour:
 
 - **Dedupe:** raising with a `dedupeKey` that is already firing returns `200 { ..., "deduplicated": true }` and sends nothing. Without a `dedupeKey` every call raises a new event.
-- **Resolve:** answers 404 if no open AI event has that `dedupeKey`. A resolved event sends a "Resolved" notification. Events never resolve on their own, so the agent must resolve them.
+- **Resolve:** answers 404 if no open AI event has that `dedupeKey`. Without `serviceId` it resolves the host event with that key, else the one service event with it (409 if several services have one open: give the `serviceId`). A resolved event sends a "Resolved" notification. Events never resolve on their own, so the agent must resolve them.
 - **Rate limit:** at most 10 new AI events per hour in total; beyond that, 429 with `Retry-After` (seconds). Deduplicated calls and resolves do not count.
 - **Errors:** 401 without a valid `OBSY_AI_TOKEN` (or when it is not set), 400 for a body that is not a JSON object, 413 for a body over 16 KiB, 422 with `{ "errors": [...] }` for invalid fields or an unknown `serviceId`.
 

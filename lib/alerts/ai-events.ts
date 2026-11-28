@@ -128,7 +128,14 @@ export async function handleAiEventPost(request: Request, deps: AiEventDeps): Pr
 
   if (resolveRequested) {
     const suffix = `:ai:${dedupeKey}`;
-    const event = open.find((e) => (serviceId !== undefined ? e.target === target : e.target.endsWith(suffix)));
+    // Exact target first (the service given, or the host). Without a serviceId, a service event with this key is
+    // found too, but only when it is the only one, so the call never resolves an event the caller did not mean.
+    let event = open.find((e) => e.target === target);
+    if (!event && serviceId === undefined) {
+      const matches = open.filter((e) => e.target.endsWith(suffix));
+      if (matches.length > 1) return json({ error: "Several services have an open AI event with this dedupeKey; give the serviceId" }, 409);
+      event = matches[0];
+    }
     if (!event) return json({ error: "No open AI event with this dedupeKey" }, 404);
     store.resolveAlertEvent(event.id, now);
     const stored = splitAiMessage(event.message);
