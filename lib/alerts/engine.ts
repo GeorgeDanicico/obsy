@@ -23,6 +23,11 @@ export const RESOLVE_AFTER_FALSE = 2;
 /** "for" is met slightly early so a 15 s "for" fires on the second 15 s cycle despite timer jitter. */
 export const FOR_SLACK_MS = 2_000;
 export const STORE_RETRY_MS = 5 * 60_000;
+/**
+ * A PENDING alert whose condition was last seen longer ago than this (Obsy was down, the collector stalled,
+ * data was missing, the clock jumped) starts its "for" again: one sample after a gap is no proof it held all along.
+ */
+export const MAX_PENDING_GAP_MS = 2 * 60_000;
 export const EVENT_SOURCE = "engine";
 
 export type AlertStore = Pick<Store, "upsertAlertState" | "getAlertStates" | "deleteAlertState" | "insertAlertEvent" | "resolveAlertEvent">;
@@ -46,6 +51,8 @@ type Tracked = {
   lastNotifiedAt: number | null;
   falseCount: number;
   eventId: string | null;
+  /** When the condition was last evaluated (in memory only; null for a state loaded from the store). */
+  seenAt: number | null;
 };
 
 export type ActiveAlert = {
@@ -199,6 +206,7 @@ export function createAlertEngine(deps: AlertEngineDeps) {
         lastNotifiedAt: row.lastNotifiedAt,
         falseCount: 0,
         eventId: row.state === "firing" ? eventIdFor(row.ruleId, row.target, row.since) : null,
+        seenAt: null,
       });
     }
     // States that changed while the store was closed.
@@ -295,7 +303,7 @@ export function createAlertEngine(deps: AlertEngineDeps) {
 
     if (!t) {
       if (!condition) return;
-      t = { ruleId: instance.ruleId, target: instance.target, state: "pending", since: at, value: reading.value, lastNotifiedAt: null, falseCount: 0, eventId: null };
+      t = { ruleId: instance.ruleId, target: instance.target, state: "pending", since: at, value: reading.value, lastNotifiedAt: null, falseCount: 0, eventId: null, seenAt: at };
       tracked.set(instance.key, t);
       if (instance.forMs - FOR_SLACK_MS > 0) {
         persist(t);
@@ -303,6 +311,8 @@ export function createAlertEngine(deps: AlertEngineDeps) {
       }
     }
     const muted = () => isMuted(instance, config.mutes, services, at, t!.since);
+    const seenAt = t.seenAt;
+    t.seenAt = at;
 
     if (t.state === "pending") {
       if (!condition) {
@@ -311,13 +321,27 @@ export function createAlertEngine(deps: AlertEngineDeps) {
         return;
       }
       t.value = reading.value;
+      // Loaded after a restart, after a gap in the data, or the clock went back: "for" starts again.
+      if (seenAt === null || at < seenAt || at - seenAt > MAX_PENDING_GAP_MS || at < t.since) {
+        t.since = at;
+        persist(t);
+      }
       if (at - t.since >= instance.forMs - FOR_SLACK_MS) fire(instance, t, at, muted());
       return;
     }
 
     t.value = reading.value;
+    // The clock went back: keep the reminder schedule from stalling until it catches up.
+    if (t.lastNotifiedAt !== null && t.lastNotifiedAt > at) t.lastNotifiedAt = at;
     if (condition) {
       t.falseCount = 0;
+      // Fired while muted and still firing now that the mute is over: announce it (once).
+      if (t.lastNotifiedAt === null && !muted()) {
+        queue.push(notification("firing", instance, t, at));
+        t.lastNotifiedAt = at;
+        persist(t);
+        return;
+      }
       const repeatMs = config.channels.telegram.repeat === null ? undefined : tryParseDuration(config.channels.telegram.repeat);
       if (instance.severity === "critical" && repeatMs !== undefined && at - (t.lastNotifiedAt ?? t.since) >= repeatMs && !muted()) {
         queue.push(notification("reminder", instance, t, at));

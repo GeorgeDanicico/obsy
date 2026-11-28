@@ -281,6 +281,21 @@ describe("mutes and reminders", () => {
     expect(await h.flush()).toEqual([]);
   });
 
+  it("an alert that fired while muted is announced once the mute is over", async () => {
+    const until = new Date(T0 + 3_600_000).toISOString();
+    const h = setup({ config: defaults({ overrides: [{ rule: "host-cpu", for: null }], mutes: [{ rule: "host-cpu", until }] }) });
+    const cpu = { system: { cpuPercent: 99 } };
+    h.run(0, cpu);
+    h.runFor(4, cpu);
+    expect(await h.flush()).toEqual([]);
+    h.run(3_600_000, cpu);
+    h.runFor(4, cpu);
+    expect(await h.flush()).toEqual(["firing:host-cpu@host"]);
+    expect(h.notifier.all[0].startedAt).toBe(T0);
+    h.runFor(2, { system: { cpuPercent: 10 } });
+    expect(await h.flush()).toEqual(["firing:host-cpu@host", "resolved:host-cpu@host"]);
+  });
+
   it("expired mutes are ignored", async () => {
     const h = setup({ config: defaults({ overrides: [{ rule: "host-memory", for: null }], mutes: [{ service: "host", until: new Date(T0 - 1).toISOString() }] }) });
     h.run(0, hot);
@@ -344,13 +359,35 @@ describe("persistence", () => {
     expect(store.listAlertEvents()).toEqual([expect.objectContaining({ state: "resolved" })]);
   });
 
-  it("keeps a PENDING state across a restart", async () => {
+  it("keeps a PENDING state across a restart, but its `for` starts again (one sample after a restart proves nothing)", async () => {
     const store = memoryStore();
     const first = harness({ store });
     first.run(0, hot);
     const second = harness({ store });
-    second.run(5 * 60_000, hot);
-    expect(second.state("host-memory", "host")).toMatchObject({ state: "firing", since: T0 });
+    second.engine.load();
+    expect(second.engine.activeAlerts()).toEqual([expect.objectContaining({ ruleId: "host-memory", state: "pending", startedAt: T0 })]);
+    second.run(60 * 60_000, hot);
+    expect(second.state("host-memory", "host")).toMatchObject({ state: "pending", since: T0 + 60 * 60_000 });
+    second.runFor(20, hot);
+    expect(second.state("host-memory", "host")!.state).toBe("firing");
+    expect(await second.flush()).toEqual(["firing:host-memory@host"]);
+  });
+
+  it("a gap in the data or a clock jump restarts a PENDING `for`", async () => {
+    const h = setup();
+    h.run(0, hot);
+    h.runFor(4, hot);
+    h.run(3 * 60_000, hot); // e.g. the collector stalled for 3 minutes
+    h.runFor(19, hot);
+    expect(h.state("host-memory", "host")!.state).toBe("pending");
+    h.runFor(1, hot);
+    expect(h.state("host-memory", "host")!.state).toBe("firing");
+
+    const back = setup();
+    back.run(0, hot);
+    back.run(-3_600_000, hot); // the clock went back an hour
+    back.runFor(20, hot);
+    expect(back.state("host-memory", "host")!.state).toBe("firing");
   });
 
   it("works in memory while the store cannot be opened, and catches up when it opens", async () => {
