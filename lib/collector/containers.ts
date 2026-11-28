@@ -44,13 +44,16 @@ export function unknownApp(app: AppEntry, now: number, error = "Docker is not av
   };
 }
 
-/** Same status rules as v1: offline when stopped; live when running and not unhealthy, or when the health check passes. */
+/**
+ * Offline when stopped; degraded when running but Docker reports it unhealthy (Service down fires for that too) or the
+ * latest http check failed; live otherwise. A healthcheck still `starting` is not unhealthy.
+ */
 export function appMetrics(app: AppEntry, inspected: DockerInspect | undefined, stat: DockerStat | undefined, checkOk: boolean | undefined, now: number): AppMetrics {
   if (!inspected) return unknownApp(app, now, "Container not found");
   const state = inspected.State;
   const running = Boolean(state?.Running);
   const health = state?.Health?.Status ?? "none";
-  const live = checkOk ?? (running && health !== "unhealthy");
+  const live = running && health !== "unhealthy" && checkOk !== false;
   const memory = parsePair(stat?.MemUsage);
   const network = parsePair(stat?.NetIO);
   const block = parsePair(stat?.BlockIO);

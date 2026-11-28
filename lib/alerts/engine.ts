@@ -13,7 +13,7 @@ import { tryParseDuration } from "../config/types";
 import type { CycleEvent } from "../collector/snapshot";
 import type { Store } from "../store/types";
 import { resolveAlertsConfig, type AlertsConfig, type ResolvedAlertsConfig } from "./config";
-import { metricDefinition, observeCycle, readMetric, RestartHistory, servicesDownByContainer, type MetricId, type Reading } from "./metrics";
+import { metricDefinition, observeCycle, readMetric, RestartHistory, servicesDownByContainer, type MetricId, type MetricInput, type Reading } from "./metrics";
 import type { NotificationQueue, DeliveryResult } from "./queue";
 import { expandRules, HOST_TARGET, instanceKey, isMuted, type ExpandedRule, type RuleInstance } from "./rules";
 import type { AlertNotification, Comparison, InstanceState, NotificationKind, Severity } from "./types";
@@ -152,6 +152,8 @@ export function createAlertEngine(deps: AlertEngineDeps) {
   let lastEvaluationMs: number | null = null;
   let lastError: EngineStatus["lastError"] = null;
   let dockerAvailable: boolean | null = null;
+  /** The latest cycle's input: messages say whether a down container is stopped or unhealthy. */
+  let currentInput: MetricInput | null = null;
 
   // ---- persistence ----
 
@@ -228,7 +230,9 @@ export function createAlertEngine(deps: AlertEngineDeps) {
   function describe(instance: RuleInstance, value: number | null): string {
     const metric = metricDefinition(instance.metric);
     const checkId = instance.ref.kind === "check" ? instance.ref.checkId : undefined;
-    if (instance.message) return instance.message({ targetLabel: instance.targetLabel, value, threshold: instance.threshold, unit: metric.unit, ...(checkId ? { checkId } : {}) });
+    const app = instance.ref.kind === "container" ? currentInput?.appsByContainer.get(instance.ref.container) : undefined;
+    const unhealthy = app !== undefined && app.status !== "offline" && app.status !== "unknown" && app.health === "unhealthy";
+    if (instance.message) return instance.message({ targetLabel: instance.targetLabel, value, threshold: instance.threshold, unit: metric.unit, ...(checkId ? { checkId } : {}), ...(unhealthy ? { unhealthy } : {}) });
     return `${instance.targetLabel}: ${metric.label} is ${formatValue(value, metric.unit)} (${instance.comparison} ${formatValue(instance.threshold, metric.unit)})`;
   }
 
@@ -371,6 +375,7 @@ export function createAlertEngine(deps: AlertEngineDeps) {
         ensureStore();
         const { resolved, rules } = expand(event.config, alerts, event.snapshot.hostname);
         const input = observeCycle(event, at, restarts);
+        currentInput = input;
         dockerAvailable = input.dockerAvailable;
         const live = new Set<string>();
         const coveredByContainer = servicesDownByContainer(event.config, input);

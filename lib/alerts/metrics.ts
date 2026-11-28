@@ -15,6 +15,7 @@ export const METRIC_IDS = [
   "host.load1",
   "docker.available",
   "container.running",
+  "container.up",
   "container.memory.percent_of_limit",
   "container.cpu.percent",
   "container.restarts_10m",
@@ -59,6 +60,7 @@ export const METRICS: readonly MetricDefinition[] = [
   { id: "host.load1", label: "Host load (1 min)", unit: "", scope: "host", defaultComparison: "above", defaultThreshold: 4, resolveMargin: 0.2, needsDocker: false, description: "1-minute load average." },
   { id: "docker.available", max: 1, label: "Docker reachable", unit: "", scope: "host", boolean: true, defaultComparison: "below", defaultThreshold: 1, needsDocker: false, description: "1 while Obsy can talk to Docker, 0 otherwise." },
   { id: "container.running", max: 1, label: "Container running", unit: "", scope: "container", boolean: true, defaultComparison: "below", defaultThreshold: 1, needsDocker: true, description: "1 while the container runs, 0 when it is stopped or missing." },
+  { id: "container.up", max: 1, label: "Container up", unit: "", scope: "container", boolean: true, defaultComparison: "below", defaultThreshold: 1, needsDocker: true, description: "1 while the container runs and its Docker healthcheck (if any) does not report unhealthy; 0 when it is stopped, missing or unhealthy. A healthcheck still starting counts as up." },
   { id: "container.memory.percent_of_limit", max: 100, label: "Container memory (of limit)", unit: "%", scope: "container", defaultComparison: "above", defaultThreshold: 90, resolveMargin: 2, needsDocker: true, description: "Memory use as a share of the container's memory limit (unknown without a limit)." },
   { id: "container.cpu.percent", label: "Container CPU", unit: "%", scope: "container", defaultComparison: "above", defaultThreshold: 90, resolveMargin: 2, needsDocker: true, description: "CPU use of the container (100 % = one core)." },
   { id: "container.restarts_10m", label: "Restarts in 10 min", unit: "", scope: "container", defaultComparison: "above", defaultThreshold: 2, needsDocker: true, description: "How often the container restarted in the last 10 minutes." },
@@ -186,7 +188,7 @@ function checkResult(input: MetricInput, serviceId: string, checkId: string) {
 
 /**
  * Services whose failing checks "Service down" should not report on its own: a container of the service is not
- * running (its own "Service down" instance already says so; the checks then fail as a consequence), or Docker is
+ * up: stopped, missing or Docker-unhealthy (its own "Service down" instance already says so; the checks then fail as a consequence), or Docker is
  * unreachable (the one "Docker unreachable" alert covers every container-backed service, instead of one alert each).
  * Services with checks only are never in the set.
  */
@@ -199,7 +201,7 @@ export function servicesDownByContainer(config: ServicesConfig, input: MetricInp
       out.add(service.id);
       continue;
     }
-    const down = containers.some((container) => readMetric("container.running", { kind: "container", serviceId: service.id, container: container.name }, input)?.value === 0);
+    const down = containers.some((container) => readMetric("container.up", { kind: "container", serviceId: service.id, container: container.name }, input)?.value === 0);
     if (down) out.add(service.id);
   }
   return out;
@@ -229,6 +231,9 @@ export function readMetric(metric: MetricId, target: TargetRef, input: MetricInp
         // Docker answered: a missing container ("unknown") is as down as a stopped one.
         if (!app) return undefined;
         return plain(app.status === "live" || app.status === "degraded" ? 1 : 0);
+      case "container.up":
+        if (!app) return undefined;
+        return plain((app.status === "live" || app.status === "degraded") && app.health !== "unhealthy" ? 1 : 0);
       case "container.memory.percent_of_limit": {
         if (!app || app.status === "offline" || app.status === "unknown") return undefined;
         // Without a limit, docker stats reports the host's memory as the limit.

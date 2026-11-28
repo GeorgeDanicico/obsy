@@ -44,6 +44,19 @@ describe("readMetric", () => {
     expect(readMetric("service.p95_ms", { kind: "service", serviceId: "obsy" }, input({ at: T0, dockerAvailable: false, serviceMetrics: { obsy: { p95Ms: 10 } } }))).toBeUndefined();
   });
 
+  it("container.up: 0 when stopped, missing or Docker-unhealthy; starting and degraded-by-check stay up", () => {
+    const target = { kind: "container", serviceId: "obsy", container: "obsy-obsy-1" } as const;
+    const up = (app: Record<string, unknown>) => readMetric("container.up", target, input({ at: T0, apps: { "obsy-obsy-1": app } }))?.value;
+    expect(up({})).toBe(1);
+    expect(up({ health: "starting" })).toBe(1);
+    expect(up({ status: "degraded", health: "healthy" })).toBe(1);
+    expect(up({ status: "degraded", health: "unhealthy" })).toBe(0);
+    expect(up({ status: "offline" })).toBe(0);
+    expect(up({ status: "unknown" })).toBe(0);
+    expect(readMetric("container.running", target, input({ at: T0, apps: { "obsy-obsy-1": { status: "degraded", health: "unhealthy" } } }))?.value).toBe(1);
+    expect(readMetric("container.up", target, input({ at: T0, dockerAvailable: false }))).toBeUndefined();
+  });
+
   it("reads check metrics from the feed only", () => {
     const check = { kind: "check", serviceId: "expense-tracker", checkId: "home", check: { id: "home", type: "http", url: "https://x/" } } as const;
     const withFeed = input({ at: T0, checks: [{ serviceId: "expense-tracker", checkId: "home", at: T0, ok: true, latencyMs: 120, consecutiveFailures: 0, tlsDaysLeft: 9 }] });

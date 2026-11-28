@@ -464,6 +464,11 @@ describe("container status from check results", () => {
     expect(appMetrics(app, inspected, undefined, undefined, T0).status).toBe("live");
     expect(appMetrics(app, { State: { Running: false } }, undefined, false, T0).status).toBe("offline");
   });
+  it("is degraded while Docker reports the container unhealthy, even when the check passes; starting is not unhealthy", () => {
+    expect(appMetrics(app, { State: { Running: true, Health: { Status: "unhealthy" } } }, undefined, true, T0).status).toBe("degraded");
+    expect(appMetrics(app, { State: { Running: true, Health: { Status: "unhealthy" } } }, undefined, undefined, T0).status).toBe("degraded");
+    expect(appMetrics(app, { State: { Running: true, Health: { Status: "starting" } } }, undefined, undefined, T0).status).toBe("live");
+  });
 });
 
 // ---- TLS against a real self-signed server ----
