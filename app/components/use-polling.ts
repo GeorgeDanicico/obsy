@@ -20,11 +20,13 @@ export function usePolling<T>(url: string | null, intervalMs: number): Polled<T>
 
     const run = async () => {
       controller?.abort();
-      controller = new AbortController();
+      const own = new AbortController();
+      controller = own;
       try {
-        const response = await fetch(url, { cache: "no-store", signal: controller.signal });
+        const response = await fetch(url, { cache: "no-store", signal: own.signal });
         const body = (await response.json().catch(() => null)) as (T & { error?: string }) | null;
-        if (cancelled) return;
+        // Aborted while reading the body (a newer request started): json() rejected, so `body` is null; drop it.
+        if (cancelled || own.signal.aborted) return;
         if (!response.ok) setState((s) => ({ url, data: s.url === url ? s.data : null, error: body?.error ?? `Request failed (${response.status})`, status: response.status }));
         else setState({ url, data: body, error: null, status: response.status });
       } catch (error) {
