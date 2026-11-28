@@ -382,6 +382,21 @@ describe("AI & integrations settings and read access", () => {
     expect((await getServices(new Request("http://obsy.test/api/services", { headers }))).status).toBe(403);
   });
 
+  it("never shows the webhook URL's path or query in GET /api/alerts or the PUT /api/alerts/config answer", async () => {
+    process.env.OBSY_API_TOKEN = SECRETS.OBSY_API_TOKEN;
+    const config = { ...defaultAlertsConfig(), channels: { webhook: { enabled: true, url: "https://user:pw@hooks.test/path/URL-SECRET-111?key=URL-SECRET-000" } } } as AlertsConfig;
+    seed(config);
+    for (const headers of [{}, { authorization: `Bearer ${SECRETS.OBSY_API_TOKEN}` }]) {
+      const text = JSON.stringify(await (await getAlerts(new Request("http://obsy.test/api/alerts", { headers }))).json());
+      for (const secret of ["URL-SECRET-000", "URL-SECRET-111", "pw@"]) expect(text).not.toContain(secret);
+      expect(JSON.parse(text).config.channels.webhook).toMatchObject({ enabled: true, url: "https://hooks.test" });
+    }
+    const put = await call(putConfig, "alerts-config", { method: "PUT", body: config });
+    expect(put.status).toBe(200);
+    expect(JSON.stringify(await put.json())).not.toContain("URL-SECRET");
+    expect(stored().channels?.webhook?.url).toBe(config.channels!.webhook!.url);
+  });
+
   it("lets GET /api/alerts and /api/alerts/events through with the read token only", async () => {
     process.env.OBSY_API_TOKEN = SECRETS.OBSY_API_TOKEN;
     const good = { authorization: `Bearer ${SECRETS.OBSY_API_TOKEN}` };

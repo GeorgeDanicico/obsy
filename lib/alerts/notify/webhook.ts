@@ -8,7 +8,7 @@
 import { createHmac } from "node:crypto";
 import os from "node:os";
 
-import { getAlertsConfig, WEBHOOK_EVENTS, type WebhookChannel } from "../config";
+import { getAlertsConfig, WEBHOOK_EVENTS, webhookOrigin, type WebhookChannel } from "../config";
 import type { AlertNotification, NotificationKind, Notifier } from "../types";
 
 export const DEFAULT_TIMEOUT_MS = 10_000;
@@ -135,12 +135,7 @@ export class WebhookNotifier implements Notifier {
   }
 
   status(): WebhookStatus {
-    let urlHost: string | null = null;
-    try {
-      urlHost = this.last?.url ? new URL(this.last.url).origin : null;
-    } catch {
-      urlHost = null;
-    }
+    const urlHost = webhookOrigin(this.last?.url);
     return {
       configured: !!this.last?.url,
       enabled: !!this.last?.enabled,

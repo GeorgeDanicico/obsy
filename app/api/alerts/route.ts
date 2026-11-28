@@ -1,7 +1,7 @@
 import path from "node:path";
 import { checkReadAccess } from "@/lib/auth";
 import { getAlertEngine } from "@/lib/alerts/runtime";
-import { getAlertsConfig, getAlertsConfigStatus } from "@/lib/alerts/config";
+import { getAlertsConfig, getAlertsConfigStatus, redactAlertsConfig } from "@/lib/alerts/config";
 import { METRICS } from "@/lib/alerts/metrics";
 import { DEFAULT_RULES } from "@/lib/alerts/defaults";
 import { configDir } from "@/lib/config/dir";
@@ -46,7 +46,7 @@ export async function GET(request: Request) {
     catalogue: METRICS,
     defaultRuleIds: DEFAULT_RULES.map((rule) => rule.id),
     services,
-    config,
+    config: redactAlertsConfig(config),
     configStatus: getAlertsConfigStatus(),
     events,
     eventsError,

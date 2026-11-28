@@ -1,4 +1,5 @@
 import { checkWriteAccess } from "@/lib/auth";
+import { redactAlertsConfig } from "@/lib/alerts/config";
 import { replaceAlertsConfig } from "@/lib/alerts/edit";
 import { fail, failure, isFailure, json, readObject } from "../_util";
 
@@ -12,5 +13,5 @@ export async function PUT(request: Request) {
   if (!body) return fail(400, "The body must be a JSON object (the whole alerts.json)");
   const result = await replaceAlertsConfig(body as never);
   if (isFailure(result)) return failure(result);
-  return json({ config: result.config });
+  return json({ config: redactAlertsConfig(result.config) });
 }

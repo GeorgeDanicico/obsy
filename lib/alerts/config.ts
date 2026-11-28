@@ -37,6 +37,22 @@ export type WebhookChannel = {
   timeoutMs?: number;
 };
 
+/** The webhook URL's origin only: its path, query and user info may hold a secret. */
+export function webhookOrigin(url: string | undefined): string | null {
+  try {
+    return url ? new URL(url).origin : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A copy of the config for API answers: the webhook URL is cut to its origin (alerts.json keeps the full URL). */
+export function redactAlertsConfig<T extends AlertsConfig>(config: T): T {
+  const webhook = config.channels?.webhook;
+  if (!webhook || typeof webhook.url !== "string") return config;
+  return { ...config, channels: { ...config.channels, webhook: { ...webhook, url: webhookOrigin(webhook.url) ?? "" } } };
+}
+
 export const WEBHOOK_EVENTS: readonly NotificationKind[] = ["firing", "resolved", "reminder"];
 
 export type AlertOverride = {

@@ -37,7 +37,7 @@ For the webhook, add a channel to `~/.config/obsy/alerts.json` (or leave it as i
 }
 ```
 
-- `url` must be `http` or `https`. The query string and path may hold a secret, so Settings and errors only show the origin.
+- `url` must be `http` or `https`. The query string and path may hold a secret, so Settings, errors and the `config` in `GET /api/alerts` only show the origin.
 - `events` is any non-empty subset of `firing`, `resolved`, `reminder`. The default is `firing` and `resolved`.
 - `timeoutMs` is 1000 to 60000 (default 10000).
 - Obsy runs in a container: a receiver on the VPS host is reachable at `host.docker.internal` (the compose file maps it).
