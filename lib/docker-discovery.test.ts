@@ -84,6 +84,10 @@ describe("discoverCandidates", () => {
     clearDiscoveryCache();
     const neither = await discoverCandidates({ run: fakeRunner().run, config: empty, env: {}, hostname: "vps" });
     expect(neither.candidates.map((c) => c.container)).toContain("obsy-obsy-1");
+    // A short host name that happens to be hex (Obsy outside Docker on a host called "a") hides nothing.
+    clearDiscoveryCache();
+    const shortHex = await discoverCandidates({ run: fakeRunner().run, config: empty, env: {}, hostname: "a" });
+    expect(shortHex.candidates.map((c) => c.container)).toContain("shop-web-1");
   });
 
   it("leaves out monitored containers and keeps new suggestions' ids unique", async () => {

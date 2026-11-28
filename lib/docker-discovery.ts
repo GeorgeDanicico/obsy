@@ -129,8 +129,10 @@ async function listRunning(run: DockerRunner): Promise<RawContainer[]> {
 function isSelf(container: RawContainer, env: Record<string, string | undefined>, hostname: string | undefined): boolean {
   const named = env.OBSY_CONTAINER_NAME?.trim();
   if (named && container.name === named) return true;
-  const host = hostname?.trim();
-  return !!host && container.id.length > 0 && (container.id.startsWith(host) || host.startsWith(container.id.slice(0, 12)));
+  // Docker sets a container's hostname to the first 12 hex digits of its id; any other host name says nothing.
+  const host = hostname?.trim().toLowerCase();
+  if (!host || !/^[0-9a-f]{12,64}$/.test(host) || container.id.length < 12) return false;
+  return container.id.startsWith(host) || host.startsWith(container.id.slice(0, 12));
 }
 
 export async function discoverCandidates(options: DiscoverOptions): Promise<DiscoveryResult> {
