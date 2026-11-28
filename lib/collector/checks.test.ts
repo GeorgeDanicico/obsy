@@ -360,6 +360,20 @@ describe("check runner results", () => {
   });
 });
 
+describe("check runner with very long intervals", () => {
+  it("does not hammer a check whose interval overflows setTimeout (over ~24.8 days)", async () => {
+    const runHttp = vi.fn(async () => ok());
+    const runner = createCheckRunner({ runHttp: runHttp as never, random: () => 0, log: () => {} });
+    const warn = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+    runner.sync(configOf([httpCheck("http://x/", { interval: "1000h" })]));
+    runner.start();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    runner.stop();
+    warn.mockRestore();
+    expect(runHttp.mock.calls.length).toBeLessThanOrEqual(1);
+  });
+});
+
 describe("check runner failure streaks across restarts and edits", () => {
   it("a restarted runner continues a current failure streak from obsy.db, but not a stale one", async () => {
     const store = openStore(":memory:");

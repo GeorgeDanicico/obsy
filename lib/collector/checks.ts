@@ -12,6 +12,7 @@ export const TLS_REFRESH_MS = 6 * 60 * 60_000;
 /** A check added while the runner is already going first runs within this long. */
 export const ADDED_CHECK_JITTER_MS = 5_000;
 const PENDING_WRITES_MAX = 500;
+const MAX_TIMER_MS = 2 ** 31 - 1;
 /** How far back a restarted runner looks in obsy.db to pick up a failure streak (see `seedStreak`). */
 const STREAK_LOOKBACK_MS = 24 * 60 * 60_000;
 const STREAK_MAX_ROWS = 1000;
@@ -232,10 +233,16 @@ export function createCheckRunner(deps: CheckRunnerDeps = {}) {
 
   function schedule(entry: Entry, delayMs: number) {
     if (entry.handle !== undefined) timers.clearTimeout(entry.handle);
+    // setTimeout fires after 1 ms for anything above 2^31-1 ms (~24.8 days): wait in steps instead.
+    const step = Math.min(delayMs, MAX_TIMER_MS);
     entry.handle = timers.setTimeout(() => {
       entry.handle = undefined;
+      if (step < delayMs) {
+        if (started && !entry.removed) schedule(entry, delayMs - step);
+        return;
+      }
       void runEntry(entry);
-    }, delayMs);
+    }, step);
   }
 
   function drop(entry: Entry) {
