@@ -16,9 +16,12 @@ function servicesFile(): ConfigFile<ServicesConfig> {
 
 const globalForServices = globalThis as typeof globalThis & { __obsyServicesEnsured?: Map<string, Promise<EnsureResult>> };
 
+/** How long a failed attempt is remembered before the next call tries again (every caller would otherwise retry and log). */
+export const ENSURE_RETRY_MS = 60_000;
+
 /**
  * Makes sure services.json exists, migrating the v1 apps config once per process and directory.
- * A failed attempt is forgotten so the next call tries again.
+ * A failed attempt is forgotten after a minute so a later call tries again.
  */
 export function ensureServicesConfig(): Promise<EnsureResult> {
   const dir = configDir();
@@ -26,10 +29,14 @@ export function ensureServicesConfig(): Promise<EnsureResult> {
   let pending = ensured.get(dir);
   if (!pending) {
     const file = servicesFile();
-    pending = ensureServicesConfigAt({ dir, save: (config) => file.save(config) });
-    pending.catch((error: unknown) => {
-      ensured.delete(dir);
-      console.error(`[obsy] could not create ${SERVICES_FILE}: ${error instanceof Error ? error.message : String(error)}`);
+    const attempt = ensureServicesConfigAt({ dir, save: (config) => file.save(config) });
+    pending = attempt;
+    attempt.catch((error: unknown) => {
+      console.error(`[obsy] could not create ${SERVICES_FILE} (retrying in ${ENSURE_RETRY_MS / 1000}s): ${error instanceof Error ? error.message : String(error)}`);
+      const forget = setTimeout(() => {
+        if (ensured.get(dir) === attempt) ensured.delete(dir);
+      }, ENSURE_RETRY_MS);
+      forget.unref?.();
     });
     ensured.set(dir, pending);
   }

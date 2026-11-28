@@ -70,3 +70,27 @@ describe("services config", () => {
     expect((await getServicesConfig()).services[2].containers![0].name).toBe("obsy-obsy-1");
   });
 });
+
+describe("ensureServicesConfig retries", () => {
+  it("retries a failed migration at most once a minute, then creates services.json once the v1 file is fixed", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+      delete process.env.OBSY_APPS_CONFIG;
+      const apps = path.join(dir, "apps.json");
+      process.env.OBSY_APPS_CONFIG_PATH = apps;
+      await writeFile(apps, "[{,}]");
+      for (let i = 0; i < 5; i++) await getServicesConfig();
+      expect(errors).toHaveBeenCalledTimes(1);
+      await expect(readFile(path.join(dir, "services.json"), "utf8")).rejects.toThrow(/ENOENT/);
+
+      await writeFile(apps, "[]");
+      await vi.advanceTimersByTimeAsync(60_000);
+      await getServicesConfig();
+      expect(JSON.parse(await readFile(path.join(dir, "services.json"), "utf8"))).toEqual({ version: 2, services: [] });
+      expect(errors).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
