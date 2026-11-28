@@ -13,7 +13,7 @@ import { tryParseDuration } from "../config/types";
 import type { CycleEvent } from "../collector/snapshot";
 import type { Store } from "../store/types";
 import { resolveAlertsConfig, type AlertsConfig, type ResolvedAlertsConfig } from "./config";
-import { FallbackCheckStreaks, metricDefinition, observeCycle, readMetric, RestartHistory, type MetricId, type Reading } from "./metrics";
+import { metricDefinition, observeCycle, readMetric, RestartHistory, type MetricId, type Reading } from "./metrics";
 import type { NotificationQueue, DeliveryResult } from "./queue";
 import { expandRules, HOST_TARGET, instanceKey, isMuted, type ExpandedRule, type RuleInstance } from "./rules";
 import type { AlertNotification, Comparison, InstanceState, NotificationKind, Severity } from "./types";
@@ -140,7 +140,6 @@ export function createAlertEngine(deps: AlertEngineDeps) {
   const tracked = new Map<string, Tracked>();
   const lastValues = new Map<string, number | null>();
   const restarts = new RestartHistory();
-  const fallbackStreaks = new FallbackCheckStreaks();
 
   let store: AlertStore | null = null;
   let storeError: string | null = null;
@@ -371,7 +370,7 @@ export function createAlertEngine(deps: AlertEngineDeps) {
       try {
         ensureStore();
         const { resolved, rules } = expand(event.config, alerts, event.snapshot.hostname);
-        const input = observeCycle(event, at, restarts, fallbackStreaks);
+        const input = observeCycle(event, at, restarts);
         dockerAvailable = input.dockerAvailable;
         const live = new Set<string>();
         for (const rule of rules) {

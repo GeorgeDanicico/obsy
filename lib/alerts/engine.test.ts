@@ -159,17 +159,6 @@ describe("missing data and Docker", () => {
     ]);
   });
 
-  it("the main container's health probe stands in for the check until check results exist", async () => {
-    const h = setup();
-    const failing = { apps: { "expense-tracker-web": { status: "degraded" as const } } };
-    h.run(0, failing);
-    expect(h.state("service-down", "expense-tracker:home")).toMatchObject({ state: "ok", value: 1 });
-    h.run(15_000, failing);
-    expect(h.state("service-down", "expense-tracker:home")).toMatchObject({ state: "firing", value: 2 });
-    expect(await h.flush()).toEqual(["firing:service-down@expense-tracker:home"]);
-    expect(h.notifier.all[0].message).toBe('Expense Tracker · check home: check "home" failed 2× in a row');
-  });
-
   it("reads check results from the feed when present", async () => {
     const h = setup();
     const feed = (latencyMs: number, consecutiveFailures = 0) => ({

@@ -140,27 +140,6 @@ export class RestartHistory {
   }
 }
 
-/**
- * Until the checks job (T8) feeds results, the service's first http check is still probed by the collector
- * for the main container's "live" status. This keeps a failure streak from that, so "Service down" works.
- */
-export class FallbackCheckStreaks {
-  private readonly streaks = new Map<string, number>();
-
-  update(key: string, ok: boolean | undefined) {
-    if (ok === undefined) return;
-    this.streaks.set(key, ok ? 0 : (this.streaks.get(key) ?? 0) + 1);
-  }
-
-  get(key: string) {
-    return this.streaks.get(key);
-  }
-
-  retain(keys: ReadonlySet<string>) {
-    for (const key of this.streaks.keys()) if (!keys.has(key)) this.streaks.delete(key);
-  }
-}
-
 /** Everything a cycle offers, indexed once, plus the history the engine keeps between cycles. */
 export type MetricInput = {
   now: number;
@@ -169,35 +148,16 @@ export type MetricInput = {
   appsByContainer: ReadonlyMap<string, AppMetrics>;
   serviceMetrics: ReadonlyMap<string, ServiceLogMetrics>;
   checks: CheckResultFeed | undefined;
-  /** Fallback check results (`<serviceId>:<checkId>` → ok), only when `checks` is absent. */
-  fallbackChecks: ReadonlyMap<string, boolean>;
-  fallbackStreaks: FallbackCheckStreaks;
   restarts: RestartHistory;
 };
 
 export const checkKey = (serviceId: string, checkId: string) => `${serviceId}:${checkId}`;
 
-/** The main container's health-check result as a check result, when the collector probed it. */
-function fallbackCheckResults(config: ServicesConfig, appsByContainer: ReadonlyMap<string, AppMetrics>, dockerAvailable: boolean): Map<string, boolean> {
-  const results = new Map<string, boolean>();
-  if (!dockerAvailable) return results;
-  for (const service of config.services) {
-    const check = service.checks?.find((candidate) => candidate.type === "http");
-    if (!check || !service.containers?.length) continue;
-    // The collector probes on the main container (the first web one, else the first) while it runs.
-    const primary = service.containers.find((container) => container.role === "web") ?? service.containers[0];
-    const app = appsByContainer.get(primary.name);
-    if (!app || (app.status !== "live" && app.status !== "degraded")) continue;
-    results.set(checkKey(service.id, check.id), app.status === "live");
-  }
-  return results;
-}
-
 /**
- * Builds the input of one evaluation and advances the history (restart samples, fallback check streaks).
+ * Builds the input of one evaluation and advances the history (restart samples).
  * Call exactly once per cycle.
  */
-export function observeCycle(event: CycleEvent, now: number, restarts: RestartHistory, fallbackStreaks: FallbackCheckStreaks): MetricInput {
+export function observeCycle(event: CycleEvent, now: number, restarts: RestartHistory): MetricInput {
   const { snapshot } = event;
   const dockerAvailable = snapshot.dockerAvailable;
   const appsByContainer = new Map(snapshot.apps.map((app) => [app.container, app]));
@@ -205,14 +165,7 @@ export function observeCycle(event: CycleEvent, now: number, restarts: RestartHi
     for (const app of snapshot.apps) if (app.status !== "unknown") restarts.record(app.container, now, app.restartCount);
     restarts.retain(new Set(snapshot.apps.map((app) => app.container)));
   }
-  const fallbackChecks = event.checks ? new Map<string, boolean>() : fallbackCheckResults(event.config, appsByContainer, dockerAvailable);
-  for (const [key, ok] of fallbackChecks) fallbackStreaks.update(key, ok);
-  if (!event.checks && dockerAvailable) {
-    const keys = new Set<string>();
-    for (const service of event.config.services) for (const check of service.checks ?? []) keys.add(checkKey(service.id, check.id));
-    fallbackStreaks.retain(keys);
-  }
-  return { now, event, dockerAvailable, appsByContainer, serviceMetrics: event.serviceMetrics, checks: event.checks, fallbackChecks, fallbackStreaks, restarts };
+  return { now, event, dockerAvailable, appsByContainer, serviceMetrics: event.serviceMetrics, checks: event.checks, restarts };
 }
 
 const finite = (value: number | null | undefined): number | undefined => (typeof value === "number" && Number.isFinite(value) ? value : undefined);
@@ -277,30 +230,18 @@ export function readMetric(metric: MetricId, target: TargetRef, input: MetricInp
   if (target.kind === "service") return readServiceMetric(metric, target.serviceId, input);
 
   if (target.kind === "check") {
-    const key = checkKey(target.serviceId, target.checkId);
-    if (input.checks) {
-      const entry = checkResult(input, target.serviceId, target.checkId);
-      if (!entry) return undefined;
-      switch (metric) {
-        case "check.ok":
-          return plain(entry.ok ? 1 : 0);
-        case "check.consecutive_failures":
-          return plain(finite(entry.consecutiveFailures));
-        case "check.latency_ms":
-          // A failed run's latency is usually the timeout: "Service down" covers it, not "slow".
-          return plain(entry.ok ? finite(entry.latencyMs) : undefined);
-        case "check.tls_days_left":
-          return plain(finite(entry.tlsDaysLeft));
-      }
-      return undefined;
-    }
+    const entry = checkResult(input, target.serviceId, target.checkId);
+    if (!entry) return undefined;
     switch (metric) {
-      case "check.ok": {
-        const ok = input.fallbackChecks.get(key);
-        return plain(ok === undefined ? undefined : ok ? 1 : 0);
-      }
+      case "check.ok":
+        return plain(entry.ok ? 1 : 0);
       case "check.consecutive_failures":
-        return input.fallbackChecks.has(key) ? plain(input.fallbackStreaks.get(key)) : undefined;
+        return plain(finite(entry.consecutiveFailures));
+      case "check.latency_ms":
+        // A failed run's latency is usually the timeout: "Service down" covers it, not "slow".
+        return plain(entry.ok ? finite(entry.latencyMs) : undefined);
+      case "check.tls_days_left":
+        return plain(finite(entry.tlsDaysLeft));
     }
     return undefined;
   }

@@ -84,7 +84,7 @@ export type ServiceLogMetrics = {
   partial: boolean;
 };
 
-/** The latest result of one HTTP/TCP check (filled in by the checks job, T8). */
+/** The latest result of one HTTP/TCP check (filled in by the checks job). */
 export type CheckResultFeedEntry = {
   serviceId: string;
   checkId: string;
@@ -110,6 +110,6 @@ export type CycleEvent = {
   serviceMetrics: ReadonlyMap<string, ServiceLogMetrics>;
   /** The services config the snapshot was collected with. */
   config: ServicesConfig;
-  /** Latest HTTP/TCP check results, once the checks job exists (T8). Absent until then. */
+  /** Latest HTTP/TCP check results (the checks job). */
   checks?: CheckResultFeed;
 };

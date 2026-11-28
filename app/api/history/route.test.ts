@@ -17,7 +17,6 @@ function install(withStore = true) {
   globalForCollector.__obsyCollector = createCollector({
     runDocker: fakeDocker({ "obsy-obsy-1": { running: true } }).run,
     host: fakeHost().host,
-    probe: async () => true,
     getConfig: async () => testConfig,
     ensureConfig: async () => ({ created: false }),
     configStatus: () => ({ path: "services.json", loadedAt: null }),

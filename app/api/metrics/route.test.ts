@@ -10,7 +10,6 @@ function install(overrides: Parameters<typeof createCollector>[0] = {}) {
   const collector = createCollector({
     runDocker: docker.run,
     host: fakeHost().host,
-    probe: async () => true,
     getConfig: async () => testConfig,
     ensureConfig: async () => ({ created: false }),
     configStatus: () => ({ path: "services.json", loadedAt: null }),

@@ -1,10 +1,9 @@
-// One containers pass: inspect all, stats for the running ones, probe health checks → AppMetrics.
+// One containers pass: inspect all, stats for the running ones, health from the latest check result → AppMetrics.
 
 import type { AppEntry } from "./apps";
 import { inspectContainers, parsePair, readDockerStats, type DockerInspect, type DockerRunner, type DockerStat } from "./docker";
 import { numberOrZero } from "./host";
-import type { ProbeFn } from "./probe";
-import type { AppMetrics } from "./snapshot";
+import type { AppMetrics, CheckResultFeed } from "./snapshot";
 
 function publicFields(app: AppEntry) {
   return {
@@ -46,12 +45,12 @@ export function unknownApp(app: AppEntry, now: number, error = "Docker is not av
 }
 
 /** Same status rules as v1: offline when stopped; live when running and not unhealthy, or when the health check passes. */
-export function appMetrics(app: AppEntry, inspected: DockerInspect | undefined, stat: DockerStat | undefined, probeOk: boolean | undefined, now: number): AppMetrics {
+export function appMetrics(app: AppEntry, inspected: DockerInspect | undefined, stat: DockerStat | undefined, checkOk: boolean | undefined, now: number): AppMetrics {
   if (!inspected) return unknownApp(app, now, "Container not found");
   const state = inspected.State;
   const running = Boolean(state?.Running);
   const health = state?.Health?.Status ?? "none";
-  const live = probeOk ?? (running && health !== "unhealthy");
+  const live = checkOk ?? (running && health !== "unhealthy");
   const memory = parsePair(stat?.MemUsage);
   const network = parsePair(stat?.NetIO);
   const block = parsePair(stat?.BlockIO);
@@ -76,21 +75,20 @@ export function appMetrics(app: AppEntry, inspected: DockerInspect | undefined, 
 
 export type ContainersReading = { dockerAvailable: boolean; apps: AppMetrics[] };
 
-export async function collectContainers(options: { run: DockerRunner; apps: readonly AppEntry[]; probe: ProbeFn; now: () => number }): Promise<ContainersReading> {
-  const { run, apps, probe, now } = options;
+export async function collectContainers(options: { run: DockerRunner; apps: readonly AppEntry[]; checks?: CheckResultFeed; now: () => number }): Promise<ContainersReading> {
+  const { run, apps, checks, now } = options;
   const names = [...new Set(apps.map((app) => app.container))];
   const inspected = await inspectContainers(run, names);
   if (!inspected.available) return { dockerAvailable: false, apps: apps.map((app) => unknownApp(app, now())) };
 
   const isRunning = (name: string) => Boolean(inspected.containers.get(name)?.State?.Running);
   const running = names.filter(isRunning);
-  const [stats, probes] = await Promise.all([
-    readDockerStats(run, running),
-    Promise.all(apps.map((app) => (app.healthCheck && isRunning(app.container) ? probe(app.healthCheck).catch(() => false) : Promise.resolve(undefined)))),
-  ]);
+  const stats = await readDockerStats(run, running);
+  // The service's latest http check result (the checks job runs it; no extra request here). None yet: Docker state decides.
+  const checkOk = (app: AppEntry) => (app.healthCheck && isRunning(app.container) ? checks?.get(`${app.serviceId}:${app.healthCheck.id}`)?.ok : undefined);
   const at = now();
   return {
     dockerAvailable: true,
-    apps: apps.map((app, index) => appMetrics(app, inspected.containers.get(app.container), stats.get(app.container), probes[index], at)),
+    apps: apps.map((app) => appMetrics(app, inspected.containers.get(app.container), stats.get(app.container), checkOk(app), at)),
   };
 }

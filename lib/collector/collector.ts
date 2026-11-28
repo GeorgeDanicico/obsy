@@ -17,7 +17,7 @@ import { collectContainers } from "./containers";
 import { defaultDockerRunner, type DockerRunner } from "./docker";
 import { createHostSampler, type HostSampler } from "./host";
 import { MinuteAggregator } from "./minute";
-import { probeHttpCheck, type ProbeFn } from "./probe";
+import { createCheckRunner, type CheckRunner } from "./checks";
 import { isRestartEnabled } from "./restart";
 import { createScheduler, type JobStatus, type Timers } from "./scheduler";
 import type { CycleEvent, DashboardMetrics, ServiceLogMetrics } from "./snapshot";
@@ -39,7 +39,8 @@ export type CollectorDeps = {
   now?: () => number;
   timers?: Timers;
   runDocker?: DockerRunner;
-  probe?: ProbeFn;
+  /** The HTTP/TCP checks job (default: a runner writing to obsy.db). */
+  checks?: CheckRunner;
   host?: HostSampler;
   getConfig?: () => Promise<ServicesConfig>;
   ensureConfig?: () => Promise<unknown>;
@@ -128,7 +129,6 @@ export function createCollector(deps: CollectorDeps = {}) {
   const log = deps.log ?? ((message: string) => console.error(`[obsy] ${message}`));
   const intervals: Intervals = { ...INTERVALS, ...deps.intervals };
   const runDocker = deps.runDocker ?? defaultDockerRunner;
-  const probe = deps.probe ?? probeHttpCheck;
   const host = deps.host ?? createHostSampler({ now });
   const getConfig = deps.getConfig ?? getServicesConfig;
   const ensureConfig = deps.ensureConfig ?? ensureServicesConfig;
@@ -140,6 +140,7 @@ export function createCollector(deps: CollectorDeps = {}) {
 
   const scheduler = createScheduler({ now, timers: deps.timers, log });
   const minutes = new MinuteAggregator();
+  const checks = deps.checks ?? createCheckRunner({ now, log, getStore: () => ensureStore() });
   const listeners = new Set<CycleListener>();
 
   let latest: DashboardMetrics | undefined;
@@ -207,7 +208,9 @@ export function createCollector(deps: CollectorDeps = {}) {
     const config = await loadConfig();
     const apps = mapServicesToApps(config);
     const reading = host.read();
-    const containers = await collectContainers({ run: runDocker, apps, probe, now });
+    // Starts, restarts or drops checks when services.json changed; their results feed the container status below.
+    checks.sync(config);
+    const containers = await collectContainers({ run: runDocker, apps, checks: checks.feed(), now });
     // Checked after the Docker calls (which take a second or two), so a request that arrives meanwhile counts.
     const processes = uiActive() ? await host.processes(reading.system.memoryTotalBytes) : [];
     const at = now();
@@ -222,7 +225,7 @@ export function createCollector(deps: CollectorDeps = {}) {
     };
     lastSnapshotAt = at;
     minutes.add(at, reading.rated ? reading.system : null, containers.dockerAvailable ? containers.apps : null);
-    await emit({ snapshot: latest, serviceMetrics, config });
+    await emit({ snapshot: latest, serviceMetrics, config, checks: checks.feed() });
   }
 
   async function writeHistory() {
@@ -284,12 +287,14 @@ export function createCollector(deps: CollectorDeps = {}) {
       if (scheduler.started) return;
       startedAt = now();
       scheduler.start();
+      checks.start();
       ensureStore();
       // Maintenance also runs once at start, so retention holds even when the process never lives a full hour.
       void scheduler.run("snapshot").then(() => scheduler.run("maintenance"));
     },
     stop() {
       scheduler.stop();
+      checks.stop();
     },
     /** The latest snapshot, without marking the UI as open. */
     latest: (): DashboardMetrics | undefined => latest,
