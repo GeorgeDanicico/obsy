@@ -187,13 +187,20 @@ export async function readV1Apps(env: Record<string, string | undefined> = proce
     if (parsed.ok && Array.isArray(parsed.value)) return { apps: parsed.value, source: "OBSY_APPS_CONFIG" };
   }
   const file = path.resolve(/* turbopackIgnore: true */ env.OBSY_APPS_CONFIG_PATH ?? "/etc/obsy/apps.json");
+  let text: string;
   try {
-    const parsed = parseJson(await readFile(/* turbopackIgnore: true */ file, "utf8"));
-    if (parsed.ok && Array.isArray(parsed.value)) return { apps: parsed.value, source: file };
-  } catch {
-    // Missing or unreadable: nothing to migrate.
+    text = await readFile(/* turbopackIgnore: true */ file, "utf8");
+  } catch (error) {
+    // Missing, or a directory Docker created for a bind mount whose source did not exist: nothing to migrate.
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "EISDIR") return null;
+    // Unreadable (EACCES, ...): fail, so services.json is not created empty and the migration is retried.
+    throw error;
   }
-  return null;
+  const parsed = parseJson(text);
+  if (!parsed.ok) throw new Error(`${file} line ${parsed.line}, column ${parsed.column}: ${parsed.error}; fix it or remove it to start with an empty services.json`);
+  if (!Array.isArray(parsed.value)) throw new Error(`${file}: must be a JSON array of apps; fix it or remove it to start with an empty services.json`);
+  return { apps: parsed.value, source: file };
 }
 
 /** `docker inspect --type container <name>`: true, false when Docker says it does not exist, undefined when Docker cannot answer. */

@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -125,6 +125,28 @@ describe("readV1Apps and ensureServicesConfigAt", () => {
     expect(await readV1Apps({ OBSY_APPS_CONFIG: '[{"id":"b"}]', OBSY_APPS_CONFIG_PATH: file })).toEqual({ apps: [{ id: "b" }], source: "OBSY_APPS_CONFIG" });
     expect(await readV1Apps({ OBSY_APPS_CONFIG: "not json", OBSY_APPS_CONFIG_PATH: file })).toEqual({ apps: [{ id: "a", name: "A", container: "aa" }], source: file });
     expect(await readV1Apps({ OBSY_APPS_CONFIG_PATH: path.join(dir, "missing.json") })).toBeNull();
+  });
+
+  it("treats a missing apps file or a directory in its place as nothing to migrate", async () => {
+    expect(await readV1Apps({ OBSY_APPS_CONFIG_PATH: dir })).toBeNull();
+  });
+
+  it("fails, rather than migrating nothing, when the apps file exists but cannot be read or parsed", async () => {
+    const broken = path.join(dir, "broken.json");
+    await writeFile(broken, '[{"id": "a", "container": "aa"},]');
+    await expect(readV1Apps({ OBSY_APPS_CONFIG_PATH: broken })).rejects.toThrow(/broken\.json/);
+    const notList = path.join(dir, "object.json");
+    await writeFile(notList, '{"apps": []}');
+    await expect(readV1Apps({ OBSY_APPS_CONFIG_PATH: notList })).rejects.toThrow(/array/);
+    const locked = path.join(dir, "locked.json");
+    await writeFile(locked, "[]");
+    await chmod(locked, 0o000);
+    await expect(readV1Apps({ OBSY_APPS_CONFIG_PATH: locked })).rejects.toThrow(/EACCES|permission/i);
+
+    // services.json is not created, so the next start (with the file fixed) still migrates.
+    const file = createConfigFile({ fileName: "services.json", validate: validateServicesConfig, defaultValue: { version: 2 as const, services: [] }, dir, watch: false });
+    await expect(ensureServicesConfigAt({ dir, save: file.save, env: { OBSY_APPS_CONFIG_PATH: broken }, log: () => {} })).rejects.toThrow();
+    await expect(readFile(path.join(dir, "services.json"), "utf8")).rejects.toThrow(/ENOENT/);
   });
 
   it("migrates once, writes services.json and a report", async () => {
