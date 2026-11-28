@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Icon } from "@/app/components/icons";
 import { Loading } from "@/app/components/loading";
 import { usePolling } from "@/app/components/use-polling";
@@ -16,8 +16,22 @@ type ServicesBody = { config: ServicesConfig; version: string };
 
 export function ServiceEditor({ id }: { id: string }) {
   const router = useRouter();
-  const current = usePolling<ServicesBody>("/api/services", 0);
+  const polled = usePolling<ServicesBody>("/api/services", 0);
   const discovery = usePolling<{ candidates: DiscoveryCandidate[] }>("/api/services/discover", 0);
+  // The form edits the copy loaded first. usePolling also refetches whenever the tab becomes visible again; taking
+  // that copy would remount the form (key = version) and silently drop the user's edits after any change on disk.
+  // A stale copy is caught by If-Match (409) instead, and "Reload" takes the latest on purpose.
+  const [loaded, setLoaded] = useState<ServicesBody | null>(null);
+  /** Set by Reload: the polled copy at that moment; the next, different one is taken. */
+  const [reloadFrom, setReloadFrom] = useState<{ body: ServicesBody | null } | null>(null);
+  useEffect(() => {
+    if (!polled.data) return;
+    if (loaded === null || (reloadFrom && polled.data !== reloadFrom.body)) {
+      setLoaded(polled.data);
+      setReloadFrom(null);
+    }
+  }, [polled.data, loaded, reloadFrom]);
+  const current = { data: loaded, error: polled.error, reload: () => { setReloadFrom({ body: polled.data }); polled.reload(); } };
   const existing = current.data?.config.services.find((s) => s.id === id);
   const version = current.data?.version ?? null;
   const initial = useMemo(() => (existing ? fromService(existing) : null), [existing]);
