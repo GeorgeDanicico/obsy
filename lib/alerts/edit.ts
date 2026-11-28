@@ -4,6 +4,7 @@
 import { ConfigValidationError } from "../config/file-store";
 import { getAlertsConfig, getAlertsConfigStatus, saveAlertsConfig, type AlertMute, type AlertOverride, type AlertsConfig, type CustomRule, type TelegramChannel } from "./config";
 import { DEFAULT_RULE_IDS } from "./defaults";
+import { METRICS_BY_ID } from "./metrics";
 import type { Severity } from "./types";
 
 export type EditFailure = { status: number; error: string; errors?: string[] };
@@ -19,7 +20,16 @@ export class EditError extends Error {
 export const MUTE_DURATIONS = { "1h": 3_600_000, "8h": 8 * 3_600_000, "24h": 24 * 3_600_000 } as const;
 export type MuteDuration = keyof typeof MUTE_DURATIONS | "resolved";
 
-let queue: Promise<unknown> = Promise.resolve();
+// On globalThis like the config file registry: every route bundle must share one queue, or two routes'
+// read-modify-write cycles interleave and one update is lost.
+const globalForEdits = globalThis as typeof globalThis & { __obsyAlertsEditQueue?: Promise<unknown> };
+
+/** Runs `task` after every earlier edit or replace has finished. */
+function serialized<T>(task: () => Promise<T>): Promise<T> {
+  const next = (globalForEdits.__obsyAlertsEditQueue ?? Promise.resolve()).then(task, task);
+  globalForEdits.__obsyAlertsEditQueue = next.catch(() => {});
+  return next;
+}
 
 /**
  * Applies `edit` to a clone of the current alerts.json, prunes expired mutes and saves it. Edits run one at a
@@ -43,9 +53,37 @@ export function editAlertsConfig<T>(edit: (config: AlertsConfig, now: number) =>
       throw error;
     }
   };
-  const next = queue.then(run, run);
-  queue = next.catch(() => {});
-  return next;
+  return serialized(run);
+}
+
+/**
+ * Replaces the whole of alerts.json (the raw config endpoint), in the same queue as `editAlertsConfig` so an
+ * edit that read the file before this replace cannot write its stale copy over it. Allowed while the file on
+ * disk is invalid: this is how it gets fixed.
+ */
+export function replaceAlertsConfig(next: AlertsConfig): Promise<{ config: AlertsConfig } | EditFailure> {
+  return serialized(async () => {
+    try {
+      return { config: await saveAlertsConfig(next) };
+    } catch (error) {
+      if (error instanceof ConfigValidationError) return { status: 422, error: error.message, errors: error.errors };
+      throw error;
+    }
+  });
+}
+
+/**
+ * The service ids an edit may name: "host" plus those in services.json (null: unknown, nothing is checked).
+ * A typo would otherwise be saved and silently match nothing: a mute or override with no effect, a custom rule that never fires.
+ */
+export type KnownServices = ReadonlySet<string> | null;
+
+export function knownServices(services: { services: readonly { id: string }[] } | null): KnownServices {
+  return services ? new Set(["host", ...services.services.map((service) => service.id)]) : null;
+}
+
+function requireService(service: string | undefined, known: KnownServices, allowHost = true) {
+  if (service !== undefined && known && (!known.has(service) || (!allowHost && service === "host"))) throw new EditError(404, `Unknown service "${service}"`);
 }
 
 export function ruleIdsOf(config: AlertsConfig): Set<string> {
@@ -58,11 +96,12 @@ export type OverridePatch = { enabled?: boolean | null; threshold?: number | nul
 const OVERRIDE_FIELDS = ["enabled", "threshold", "for", "severity"] as const;
 
 /** Changes the override of (rule, service). `null` removes a field; an override left without fields is removed. */
-export function applyOverride(config: AlertsConfig, ruleId: string, service: string | undefined, patch: OverridePatch): void {
+export function applyOverride(config: AlertsConfig, ruleId: string, service: string | undefined, patch: OverridePatch, known: KnownServices = null): void {
   if (!ruleIdsOf(config).has(ruleId)) throw new EditError(404, `Unknown rule "${ruleId}"`);
   const overrides = (config.overrides ??= []);
   let index = overrides.findIndex((override) => override.rule === ruleId && override.service === service);
   if (index < 0) {
+    requireService(service, known);
     overrides.push({ rule: ruleId, ...(service !== undefined ? { service } : {}) });
     index = overrides.length - 1;
   }
@@ -83,8 +122,14 @@ export type CustomRuleInput = Omit<CustomRule, "id"> & { id?: string };
 const slug = (text: string) => text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 50) || "rule";
 
 /** Creates a custom rule (generating an id from its name) or replaces the one with the given id. Returns the rule and whether it was created. */
-export function upsertCustomRule(config: AlertsConfig, input: CustomRuleInput): { rule: CustomRule; created: boolean } {
+export function upsertCustomRule(config: AlertsConfig, input: CustomRuleInput, known: KnownServices = null): { rule: CustomRule; created: boolean } {
   const rules = (config.rules ??= []);
+  // An existing rule may keep a service that has since been removed; a new or changed one must name a real one.
+  const existing = input.id === undefined ? undefined : rules.find((rule) => rule.id === input.id);
+  if (typeof input.service === "string" && existing?.service !== input.service) {
+    // A host metric with a service is the validator's to explain (422).
+    if (METRICS_BY_ID.get(input.metric)?.scope !== "host") requireService(input.service, known, false);
+  }
   let id = input.id;
   if (id === undefined) {
     const taken = ruleIdsOf(config);
@@ -119,8 +164,9 @@ export function pruneMutes(config: AlertsConfig, now: number): void {
 const sameTarget = (mute: AlertMute, rule: string | undefined, service: string | undefined) => mute.rule === rule && mute.service === service;
 
 /** Adds a mute for a rule and/or a service, replacing an earlier one for the same scope. */
-export function addMute(config: AlertsConfig, scope: { rule?: string; service?: string }, duration: MuteDuration, now: number): AlertMute {
+export function addMute(config: AlertsConfig, scope: { rule?: string; service?: string }, duration: MuteDuration, now: number, known: KnownServices = null): AlertMute {
   if (scope.rule !== undefined && !ruleIdsOf(config).has(scope.rule)) throw new EditError(404, `Unknown rule "${scope.rule}"`);
+  requireService(scope.service, known);
   const mute: AlertMute = {
     ...(scope.rule !== undefined ? { rule: scope.rule } : {}),
     ...(scope.service !== undefined ? { service: scope.service } : {}),

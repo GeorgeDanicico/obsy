@@ -1,7 +1,6 @@
 import { checkWriteAccess } from "@/lib/auth";
-import { ConfigValidationError } from "@/lib/config/file-store";
-import { saveAlertsConfig } from "@/lib/alerts/config";
-import { fail, json, readObject } from "../_util";
+import { replaceAlertsConfig } from "@/lib/alerts/edit";
+import { fail, failure, isFailure, json, readObject } from "../_util";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -11,10 +10,7 @@ export async function PUT(request: Request) {
   if (!access.ok) return access.response;
   const body = await readObject(request);
   if (!body) return fail(400, "The body must be a JSON object (the whole alerts.json)");
-  try {
-    return json({ config: await saveAlertsConfig(body as never) });
-  } catch (error) {
-    if (error instanceof ConfigValidationError) return fail(422, error.message, error.errors);
-    throw error;
-  }
+  const result = await replaceAlertsConfig(body as never);
+  if (isFailure(result)) return failure(result);
+  return json({ config: result.config });
 }
