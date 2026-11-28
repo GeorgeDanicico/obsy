@@ -386,7 +386,7 @@ describe("AI & integrations settings and read access", () => {
     process.env.OBSY_API_TOKEN = SECRETS.OBSY_API_TOKEN;
     const config = { ...defaultAlertsConfig(), channels: { webhook: { enabled: true, url: "https://user:pw@hooks.test/path/URL-SECRET-111?key=URL-SECRET-000" } } } as AlertsConfig;
     seed(config);
-    for (const headers of [{}, { authorization: `Bearer ${SECRETS.OBSY_API_TOKEN}` }]) {
+    for (const headers of [{}, { authorization: `Bearer ${SECRETS.OBSY_API_TOKEN}` }] as Record<string, string>[]) {
       const text = JSON.stringify(await (await getAlerts(new Request("http://obsy.test/api/alerts", { headers }))).json());
       for (const secret of ["URL-SECRET-000", "URL-SECRET-111", "pw@"]) expect(text).not.toContain(secret);
       expect(JSON.parse(text).config.channels.webhook).toMatchObject({ enabled: true, url: "https://hooks.test" });
