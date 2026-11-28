@@ -125,7 +125,7 @@ def verify(secret: str, headers: dict, raw_body: bytes) -> bool:
 
 ## Read API
 
-With `OBSY_API_TOKEN` set, a request that carries an `Authorization` header must send `Bearer <OBSY_API_TOKEN>` or it gets 401. Requests without the header (the browser over Tailscale) are unchanged. `OBSY_AI_TOKEN` is not accepted for reading. Obsy listens on `127.0.0.1:3001` on the host (or use your `tailscale serve` URL):
+A request that carries an `Authorization` header must send `Bearer <OBSY_API_TOKEN>` or it gets 401 (also while `OBSY_API_TOKEN` is not set). Requests without the header (the browser over Tailscale) are unchanged. `OBSY_AI_TOKEN` is not accepted for reading. Obsy listens on `127.0.0.1:3001` on the host (or use your `tailscale serve` URL):
 
 ```bash
 BASE=http://127.0.0.1:3001
@@ -145,7 +145,7 @@ curl -s -H "$AUTH" $BASE/api/metrics                                          # 
 - `/api/history`: `scope` (`host`, `container`, `service`, `check`), `id` (not for `host`; `serviceId:checkId` for `check`), and either `range` (`1h`, `24h`, `7d`, `30d`; default `24h`) or `from` and `to` in epoch milliseconds (at most 90 days).
 - `/api/alerts/events`: `limit` (1 to 200, default 50), `state` (`firing` or `resolved`), `service`, `source`. Answers `{ "events": [...] }`; each event has `id`, `ruleId`, `target`, `severity`, `state`, `value`, `threshold`, `message`, `source`, `startedAt`, `resolvedAt` (epoch ms).
 - `/api/logs` and `/api/logs/stream` take the parameters documented in the README ("Logs API"). Log lines can contain user data.
-- **Not available to tokens:** `/api/settings`, `/api/services` (the service configuration) and `/api/services/discover` answer 403 to any request with an `Authorization` header. All writes (config, rules, mutes, restart, test) refuse tokens too.
+- **Not available to tokens:** `/api/settings`, `/api/services` (the service configuration), `/api/services/discover` and `POST /api/services/validate` answer 403 to any request with an `Authorization` header. All writes (config, rules, mutes, restart, test) refuse tokens too.
 
 ## AI events
 

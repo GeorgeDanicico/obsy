@@ -64,14 +64,12 @@ export function bearerMatches(request: Request, expected: string | undefined): b
 
 /**
  * Guard for the GET read endpoints. Without an `Authorization` header the request is a browser over Tailscale and
- * passes, as before. With one, and OBSY_API_TOKEN set, it must be `Bearer <OBSY_API_TOKEN>` (else 401).
- * The OBSY_AI_TOKEN is not a read token.
+ * passes, as before. With one, it must be `Bearer <OBSY_API_TOKEN>` (else 401, also when OBSY_API_TOKEN is not set),
+ * so a wrong token, or the OBSY_AI_TOKEN, never reads anything.
  */
 export function checkReadAccess(request: Request, env: Record<string, string | undefined> = process.env): { ok: true } | { ok: false; response: NextResponse } {
   if (!request.headers.has("authorization")) return { ok: true };
-  const expected = env.OBSY_API_TOKEN?.trim();
-  if (!expected) return { ok: true };
-  if (bearerMatches(request, expected)) return { ok: true };
+  if (bearerMatches(request, env.OBSY_API_TOKEN)) return { ok: true };
   return { ok: false, response: NextResponse.json({ error: "Invalid API token" }, { status: 401, headers: { "WWW-Authenticate": "Bearer" } }) };
 }
 
@@ -94,5 +92,6 @@ export function rejectBearer(request: Request): { ok: true } | { ok: false; resp
  *     /api/settings  /api/services  /api/services/discover
  *
  * Every POST/PUT/DELETE uses checkWriteAccess (which also refuses bearer tokens), except
- * POST /api/alerts/events (Bearer OBSY_AI_TOKEN) and POST /api/services/validate (a dry run that writes nothing).
+ * POST /api/alerts/events (Bearer OBSY_AI_TOKEN only) and POST /api/services/validate (a dry run that writes
+ * nothing; rejectBearer). app/api/route-access.test.ts asserts this for every route module.
  */
