@@ -13,7 +13,7 @@ import { tryParseDuration } from "../config/types";
 import type { CycleEvent } from "../collector/snapshot";
 import type { Store } from "../store/types";
 import { resolveAlertsConfig, type AlertsConfig, type ResolvedAlertsConfig } from "./config";
-import { metricDefinition, observeCycle, readMetric, RestartHistory, type MetricId, type Reading } from "./metrics";
+import { metricDefinition, observeCycle, readMetric, RestartHistory, servicesDownByContainer, type MetricId, type Reading } from "./metrics";
 import type { NotificationQueue, DeliveryResult } from "./queue";
 import { expandRules, HOST_TARGET, instanceKey, isMuted, type ExpandedRule, type RuleInstance } from "./rules";
 import type { AlertNotification, Comparison, InstanceState, NotificationKind, Severity } from "./types";
@@ -373,6 +373,7 @@ export function createAlertEngine(deps: AlertEngineDeps) {
         const input = observeCycle(event, at, restarts);
         dockerAvailable = input.dockerAvailable;
         const live = new Set<string>();
+        const coveredByContainer = servicesDownByContainer(event.config, input);
         for (const rule of rules) {
           for (const instance of rule.instances) {
             const reading = readMetric(instance.metric, instance.ref, input);
@@ -381,6 +382,8 @@ export function createAlertEngine(deps: AlertEngineDeps) {
             live.add(instance.key);
             // Missing data (and anything read through Docker while it is down) never changes state.
             if (!reading || (metricDefinition(instance.metric).needsDocker && !input.dockerAvailable)) continue;
+            // One "Service down" per outage: while a container of the service is down (or Docker is), its checks hold their state.
+            if (instance.ruleId === "service-down" && instance.source === "default" && instance.ref.kind === "check" && instance.serviceId !== undefined && coveredByContainer.has(instance.serviceId)) continue;
             step(instance, reading, at, resolved, event.config);
           }
         }

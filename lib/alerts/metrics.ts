@@ -184,6 +184,27 @@ function checkResult(input: MetricInput, serviceId: string, checkId: string) {
   return entry;
 }
 
+/**
+ * Services whose failing checks "Service down" should not report on its own: a container of the service is not
+ * running (its own "Service down" instance already says so; the checks then fail as a consequence), or Docker is
+ * unreachable (the one "Docker unreachable" alert covers every container-backed service, instead of one alert each).
+ * Services with checks only are never in the set.
+ */
+export function servicesDownByContainer(config: ServicesConfig, input: MetricInput): Set<string> {
+  const out = new Set<string>();
+  for (const service of config.services) {
+    const containers = service.containers ?? [];
+    if (!containers.length) continue;
+    if (!input.dockerAvailable) {
+      out.add(service.id);
+      continue;
+    }
+    const down = containers.some((container) => readMetric("container.running", { kind: "container", serviceId: service.id, container: container.name }, input)?.value === 0);
+    if (down) out.add(service.id);
+  }
+  return out;
+}
+
 /** The current value of a metric for a target; `undefined` when unknown. */
 export function readMetric(metric: MetricId, target: TargetRef, input: MetricInput): Reading | undefined {
   const system = input.event.snapshot.system;
@@ -238,8 +259,9 @@ export function readMetric(metric: MetricId, target: TargetRef, input: MetricInp
       case "check.consecutive_failures":
         return plain(finite(entry.consecutiveFailures));
       case "check.latency_ms":
-        // A failed run's latency is usually the timeout: "Service down" covers it, not "slow".
-        return plain(entry.ok ? finite(entry.latencyMs) : undefined);
+        // Time to the response headers; null when nothing answered (a timeout is never reported as latency). A run
+        // that failed only for being slower than the check's maxResponseMs still has its latency, so "Slow responses" sees it.
+        return plain(finite(entry.latencyMs));
       case "check.tls_days_left":
         return plain(finite(entry.tlsDaysLeft));
     }

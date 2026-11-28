@@ -167,10 +167,39 @@ describe("missing data and Docker", () => {
     h.run(15_000, feed(2500));
     expect(h.state("slow-response", "expense-tracker:home")).toMatchObject({ state: "pending", value: 2500 });
     for (let i = 0; i < 20; i += 1) h.run(15_000, feed(2500));
-    h.run(15_000, feed(5000, 2));
+    h.run(15_000, { checks: [{ ...feed(0, 2).checks[0], latencyMs: null }] });
     expect(await h.flush()).toEqual(["firing:slow-response@expense-tracker:home", "firing:service-down@expense-tracker:home"]);
-    // A failed run has no latency: the slow alert keeps its state.
+    // A timed-out run has no latency: the slow alert keeps its state.
     expect(h.state("slow-response", "expense-tracker:home")).toMatchObject({ state: "firing", value: null });
+  });
+
+  it("a run that failed only for exceeding maxResponseMs still feeds its latency to Slow responses", () => {
+    const h = setup();
+    h.run(15_000, { checks: [{ serviceId: "expense-tracker", checkId: "home", at: h.now + 15_000, ok: false, latencyMs: 3000, statusCode: 200, error: "slow: 3000 ms > 1000 ms", consecutiveFailures: 1 }] });
+    expect(h.state("slow-response", "expense-tracker:home")).toMatchObject({ state: "pending", value: 3000 });
+  });
+
+  it("one Service down per outage: a stopped container's failing checks do not alert separately", async () => {
+    const h = setup();
+    const failing = (n: number) => ({ checks: [{ serviceId: "expense-tracker", checkId: "home", at: h.now + 15_000, ok: false, latencyMs: null, statusCode: null, error: "ECONNREFUSED", consecutiveFailures: n }] });
+    const stopped = { "expense-tracker-web": { status: "offline" as const } };
+    for (let i = 1; i <= 6; i += 1) h.run(15_000, { apps: stopped, ...failing(i) });
+    expect(await h.flush()).toEqual(["firing:service-down@expense-tracker:expense-tracker-web"]);
+    // The container is back but the app still fails: now the check speaks.
+    h.runFor(2, failing(8));
+    expect(await h.flush()).toEqual(["firing:service-down@expense-tracker:expense-tracker-web", "firing:service-down@expense-tracker:home", "resolved:service-down@expense-tracker:expense-tracker-web"]);
+  });
+
+  it("while Docker is unreachable, checks of container-backed services do not alert one by one; checks-only services still do", async () => {
+    const config: ServicesConfig = { ...testConfig, services: [...testConfig.services, { id: "site", name: "Site", checks: [{ id: "home", type: "http", url: "https://site.example/" }] }] };
+    const h = setup();
+    const failing = (n: number) => ({
+      config,
+      dockerAvailable: false,
+      checks: ["expense-tracker", "site"].map((serviceId) => ({ serviceId, checkId: "home", at: h.now + 15_000, ok: false, latencyMs: null, statusCode: null, error: "ECONNREFUSED", consecutiveFailures: n })),
+    });
+    for (let i = 1; i <= 6; i += 1) h.run(15_000, failing(i));
+    expect(await h.flush()).toEqual(["firing:service-down@site:home", "firing:docker-unreachable@host"]);
   });
 
   it("error rate needs at least 20 requests in the window", async () => {
