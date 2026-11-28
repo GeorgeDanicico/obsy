@@ -74,6 +74,9 @@ describe("derivations", () => {
     expect(overallStatus(["up", "up"])).toBe("operational");
     expect(overallStatus(["up", "degraded"])).toBe("degraded");
     expect(overallStatus(["up", "down", "degraded"])).toBe("down");
+    // One service without data must not turn a healthy page into "waiting for the first measurements".
+    expect(overallStatus(["up", "unknown"])).toBe("operational");
+    expect(overallStatus(["unknown", "degraded"])).toBe("degraded");
   });
 });
 

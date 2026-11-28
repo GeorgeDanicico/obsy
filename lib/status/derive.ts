@@ -25,10 +25,14 @@ export function worstStatus(statuses: readonly ServiceStatus[]): ServiceStatus {
   return statuses.reduce((worst, s) => (SEVERITY[s] > SEVERITY[worst] ? s : worst));
 }
 
-/** Overall page status: the worst service; "unknown" with no services or when nothing is known at all. */
+/**
+ * Overall page status: the worst service whose status is known; "unknown" with no services or when nothing is
+ * known at all. A service without data does not hide the state of the others (the counts still show it).
+ */
 export function overallStatus(services: readonly ServiceStatus[]): OverallStatus {
-  if (!services.length || services.every((s) => s === "unknown")) return "unknown";
-  const worst = worstStatus(services);
+  const known = services.filter((s) => s !== "unknown");
+  if (!known.length) return "unknown";
+  const worst = worstStatus(known);
   return worst === "up" ? "operational" : worst;
 }
 
