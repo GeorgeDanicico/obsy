@@ -1,7 +1,7 @@
-import { ComingSoon } from "@/app/components/coming-soon";
+import { AlertsView } from "@/app/components/alerts/alerts-view";
 
 export const metadata = { title: "Alerts — Obsy" };
 
 export default function AlertsPage() {
-  return <ComingSoon text="Alert rules and where notifications go." title="Alerts" />;
+  return <AlertsView />;
 }

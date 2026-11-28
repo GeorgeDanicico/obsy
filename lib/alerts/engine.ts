@@ -404,7 +404,9 @@ export function createAlertEngine(deps: AlertEngineDeps) {
     },
 
     /** Every rule with its targets, state, latest value and effective settings (for the Alerts page). */
-    ruleInstances(): RuleView[] {
+    ruleInstances(fresh?: { services: ServicesConfig; alerts: AlertsConfig }): RuleView[] {
+      // Edits made on the Alerts page show at once, not at the next collector cycle.
+      if (expansion && fresh) expand(fresh.services, fresh.alerts, expansion.hostname);
       if (!expansion) return [];
       const at = now();
       const { resolved, services } = expansion;
