@@ -1,6 +1,6 @@
 // Types of the in-memory snapshot. `DashboardMetrics` is the `/api/metrics` response the current UI reads.
 
-import type { ContainerRole } from "../config/types";
+import type { ContainerRole, ServicesConfig } from "../config/types";
 
 export type DockerHealthStatus = "healthy" | "unhealthy" | "starting" | "none" | "unknown";
 
@@ -84,9 +84,32 @@ export type ServiceLogMetrics = {
   partial: boolean;
 };
 
+/** The latest result of one HTTP/TCP check (filled in by the checks job, T8). */
+export type CheckResultFeedEntry = {
+  serviceId: string;
+  checkId: string;
+  /** When the check finished (ms). */
+  at: number;
+  ok: boolean;
+  latencyMs?: number | null;
+  statusCode?: number | null;
+  error?: string | null;
+  /** Failed runs in a row, ending with this one (0 when it passed). */
+  consecutiveFailures: number;
+  /** Days until the https certificate expires; null/absent for http or tcp. */
+  tlsDaysLeft?: number | null;
+};
+
+/** Latest check results keyed by `<serviceId>:<checkId>`. */
+export type CheckResultFeed = ReadonlyMap<string, CheckResultFeedEntry>;
+
 /** What `onCycle` listeners receive after every 15 s collection. */
 export type CycleEvent = {
   snapshot: DashboardMetrics;
   /** The latest log metrics per service id (refreshed every 60 s, so up to a minute old). */
   serviceMetrics: ReadonlyMap<string, ServiceLogMetrics>;
+  /** The services config the snapshot was collected with. */
+  config: ServicesConfig;
+  /** Latest HTTP/TCP check results, once the checks job exists (T8). Absent until then. */
+  checks?: CheckResultFeed;
 };

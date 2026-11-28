@@ -1,0 +1,411 @@
+import { afterEach, describe, expect, it } from "vitest";
+import type { ServicesConfig } from "../config/types";
+import { openStore } from "../store/store";
+import type { Store } from "../store/types";
+import { eventIdFor } from "./engine";
+import { cycle, defaults, harness, testConfig, T0 } from "./testing";
+
+const stores: Store[] = [];
+afterEach(() => {
+  for (const store of stores.splice(0)) store.close();
+});
+function memoryStore() {
+  const store = openStore(":memory:");
+  stores.push(store);
+  return store;
+}
+function setup(options: Parameters<typeof harness>[0] = {}) {
+  const h = harness({ store: memoryStore(), ...options });
+  return h;
+}
+
+const hot = { system: { memoryPercent: 95 } };
+const cool = { system: { memoryPercent: 50 } };
+
+describe("lifecycle", () => {
+  it("OK → PENDING → FIRING after `for`, with an event row and one firing notification", async () => {
+    const h = setup();
+    h.run(0, hot);
+    expect(h.state("host-memory", "host")).toMatchObject({ state: "pending", since: T0, value: 95 });
+    expect(h.store.getAlertStates()).toEqual([{ ruleId: "host-memory", target: "host", state: "pending", since: T0, value: 95, lastNotifiedAt: null }]);
+    h.runFor(19, hot); // 4m45s
+    expect(h.state("host-memory", "host")!.state).toBe("pending");
+    h.runFor(1, hot); // 5m
+    expect(h.state("host-memory", "host")!.state).toBe("firing");
+    h.runFor(4, hot);
+    expect(await h.flush()).toEqual(["firing:host-memory@host"]);
+
+    const [n] = h.notifier.all;
+    expect(n).toMatchObject({
+      kind: "firing",
+      severity: "critical",
+      ruleId: "host-memory",
+      ruleName: "Host RAM",
+      target: "host",
+      targetLabel: "Host (vps)",
+      value: 95,
+      threshold: 90,
+      unit: "%",
+      comparison: "above",
+      startedAt: T0,
+      durationMs: 300_000,
+      eventId: eventIdFor("host-memory", "host", T0),
+      link: "/host",
+      message: "Host RAM is 95.0 % used (above 90 %)",
+    });
+    const [event] = h.store.listAlertEvents();
+    expect(event).toMatchObject({ id: n.eventId, ruleId: "host-memory", target: "host", severity: "critical", state: "firing", value: 95, threshold: 90, startedAt: T0, resolvedAt: null, source: "engine" });
+    expect(event.message).toBe(n.message);
+    expect(h.engine.activeAlerts()).toEqual([expect.objectContaining({ ruleId: "host-memory", state: "firing", eventId: n.eventId, muted: false })]);
+  });
+
+  it("PENDING that turns false goes back to OK silently", async () => {
+    const h = setup();
+    h.runFor(5, hot);
+    h.run(15_000, cool);
+    expect(h.state("host-memory", "host")!.state).toBe("ok");
+    expect(h.store.getAlertStates()).toEqual([]);
+    expect(h.store.listAlertEvents()).toEqual([]);
+    expect(await h.flush()).toEqual([]);
+  });
+
+  it("resolves only after 2 false evaluations in a row, with the duration", async () => {
+    const h = setup();
+    h.run(0, hot);
+    h.runFor(20, hot);
+    h.run(15_000, cool);
+    expect(h.state("host-memory", "host")!.state).toBe("firing");
+    h.run(15_000, hot); // resets the count
+    h.run(15_000, cool);
+    expect(h.state("host-memory", "host")!.state).toBe("firing");
+    h.run(15_000, cool);
+    expect(h.state("host-memory", "host")!.state).toBe("ok");
+    expect(await h.flush()).toEqual(["firing:host-memory@host", "resolved:host-memory@host"]);
+    const resolved = h.notifier.all[1];
+    expect(resolved).toMatchObject({ kind: "resolved", value: 50, startedAt: T0, durationMs: h.now - T0, eventId: eventIdFor("host-memory", "host", T0) });
+    expect(h.store.listAlertEvents()[0]).toMatchObject({ state: "resolved", resolvedAt: h.now });
+    expect(h.store.getAlertStates()).toEqual([]);
+  });
+
+  it("rules without `for` fire on the first true evaluation", async () => {
+    const h = setup();
+    h.run(0, { system: { diskUsedBytes: 90, diskTotalBytes: 100 } });
+    expect(await h.flush()).toEqual(["firing:host-disk@host"]);
+    h.run(15_000, { system: { diskUsedBytes: 97, diskTotalBytes: 100 } });
+    expect(await h.flush()).toEqual(["firing:host-disk@host", "firing:host-disk-critical@host"]);
+  });
+
+  it("hysteresis: a firing alert stays firing while the value hovers just under the threshold", async () => {
+    const h = setup({ config: defaults({ overrides: [{ rule: "host-memory", for: null }] }) });
+    const values = [91, 89.5, 90.5, 89, 88.5, 91, 89, 88.1, 89.9];
+    for (const memoryPercent of values) h.run(15_000, { system: { memoryPercent } });
+    expect(h.state("host-memory", "host")!.state).toBe("firing");
+    h.run(15_000, { system: { memoryPercent: 87.9 } });
+    h.run(15_000, { system: { memoryPercent: 87 } });
+    expect(h.state("host-memory", "host")!.state).toBe("ok");
+    expect(await h.flush()).toEqual(["firing:host-memory@host", "resolved:host-memory@host"]);
+  });
+
+  it("a value flapping around the threshold needs 2 false evaluations in a row to resolve", async () => {
+    const h = setup();
+    h.run(0, { system: { diskUsedBytes: 86, diskTotalBytes: 100 } });
+    for (let i = 0; i < 6; i += 1) h.run(15_000, { system: { diskUsedBytes: i % 2 ? 86 : 83, diskTotalBytes: 100 } });
+    expect(h.state("host-disk", "host")!.state).toBe("firing");
+    expect(await h.flush()).toEqual(["firing:host-disk@host"]);
+  });
+});
+
+describe("missing data and Docker", () => {
+  it("unknown values never change state", async () => {
+    const h = setup({ config: defaults({ overrides: [{ rule: "host-memory", for: null }] }) });
+    h.run(0, hot);
+    expect(h.state("host-memory", "host")!.state).toBe("firing");
+    for (let i = 0; i < 5; i += 1) h.run(15_000, { system: { memoryTotalBytes: 0, memoryPercent: 0 } });
+    expect(h.state("host-memory", "host")).toMatchObject({ state: "firing", value: null });
+    h.run(15_000, cool);
+    h.run(15_000, { system: { memoryTotalBytes: 0 } }); // missing between two false: still counts as 2 in a row
+    h.run(15_000, cool);
+    expect(h.state("host-memory", "host")!.state).toBe("ok");
+    expect(await h.flush()).toEqual(["firing:host-memory@host", "resolved:host-memory@host"]);
+  });
+
+  it("service down: a stopped container fires on the second cycle, a missing one counts as down", async () => {
+    const h = setup();
+    const stopped = { apps: { "expense-tracker-worker": { status: "offline" as const }, "obsy-obsy-1": { status: "unknown" as const, error: "Container not found" } } };
+    h.run(0, stopped);
+    expect(await h.flush()).toEqual([]);
+    h.run(15_000, stopped);
+    expect(await h.flush()).toEqual(["firing:service-down@expense-tracker:expense-tracker-worker", "firing:service-down@obsy:obsy-obsy-1"]);
+    expect(h.notifier.all[0].message).toBe("Expense Tracker worker is not running");
+    expect(h.notifier.batches).toHaveLength(1);
+  });
+
+  it("when Docker is down only docker-unreachable fires; container alerts keep their state", async () => {
+    const h = setup();
+    h.runFor(2, { apps: { "obsy-obsy-1": { status: "offline" } } });
+    expect(h.state("service-down", "obsy:obsy-obsy-1")!.state).toBe("firing");
+    h.runFor(8, { dockerAvailable: false, serviceMetrics: { "expense-tracker": { heartbeatStale: true } } });
+    expect(await h.flush()).toEqual(["firing:service-down@obsy:obsy-obsy-1", "firing:docker-unreachable@host"]);
+    expect(h.state("service-down", "obsy:obsy-obsy-1")!.state).toBe("firing");
+    expect(h.state("service-down", "expense-tracker:expense-tracker-web")!.state).toBe("ok");
+    expect(h.state("heartbeat-lost", "expense-tracker:expense-tracker-worker")!.state).toBe("ok");
+    expect(h.notifier.all[1].message).toBe("Obsy cannot talk to Docker");
+    h.runFor(2);
+    expect(await h.flush()).toEqual([
+      "firing:service-down@obsy:obsy-obsy-1",
+      "firing:docker-unreachable@host",
+      "resolved:service-down@obsy:obsy-obsy-1",
+      "resolved:docker-unreachable@host",
+    ]);
+  });
+
+  it("the main container's health probe stands in for the check until check results exist", async () => {
+    const h = setup();
+    const failing = { apps: { "expense-tracker-web": { status: "degraded" as const } } };
+    h.run(0, failing);
+    expect(h.state("service-down", "expense-tracker:home")).toMatchObject({ state: "ok", value: 1 });
+    h.run(15_000, failing);
+    expect(h.state("service-down", "expense-tracker:home")).toMatchObject({ state: "firing", value: 2 });
+    expect(await h.flush()).toEqual(["firing:service-down@expense-tracker:home"]);
+    expect(h.notifier.all[0].message).toBe('Expense Tracker · check home: check "home" failed 2× in a row');
+  });
+
+  it("reads check results from the feed when present", async () => {
+    const h = setup();
+    const feed = (latencyMs: number, consecutiveFailures = 0) => ({
+      checks: [{ serviceId: "expense-tracker", checkId: "home", at: h.now + 15_000, ok: consecutiveFailures === 0, latencyMs, consecutiveFailures }],
+    });
+    h.run(15_000, feed(2500));
+    expect(h.state("slow-response", "expense-tracker:home")).toMatchObject({ state: "pending", value: 2500 });
+    for (let i = 0; i < 20; i += 1) h.run(15_000, feed(2500));
+    h.run(15_000, feed(5000, 2));
+    expect(await h.flush()).toEqual(["firing:slow-response@expense-tracker:home", "firing:service-down@expense-tracker:home"]);
+    // A failed run has no latency: the slow alert keeps its state.
+    expect(h.state("slow-response", "expense-tracker:home")).toMatchObject({ state: "firing", value: null });
+  });
+
+  it("error rate needs at least 20 requests in the window", async () => {
+    const h = setup({ config: defaults({ overrides: [{ rule: "error-rate", for: null }] }) });
+    h.run(15_000, { serviceMetrics: { obsy: { reqPerMin: 1, errorRate: 0.5 } } }); // 15 requests
+    expect(h.state("error-rate", "obsy")).toMatchObject({ state: "ok", value: 50 });
+    h.run(15_000, { serviceMetrics: { obsy: { reqPerMin: 2, errorRate: 0.06 } } }); // 30 requests, 6 %
+    expect(h.state("error-rate", "obsy")!.state).toBe("firing");
+    expect(await h.flush()).toEqual(["firing:error-rate@obsy"]);
+  });
+
+  it("heartbeat age grows between log reads; stale log metrics count as missing", async () => {
+    const h = setup();
+    const at = T0 + 15_000;
+    h.run(15_000, { serviceMetrics: { "expense-tracker": { heartbeatAgeS: 80, at } } });
+    expect(h.state("heartbeat-lost", "expense-tracker:expense-tracker-worker")).toMatchObject({ state: "ok", value: 80 });
+    h.run(15_000, { serviceMetrics: { "expense-tracker": { heartbeatAgeS: 80, at } } });
+    expect(h.state("heartbeat-lost", "expense-tracker:expense-tracker-worker")).toMatchObject({ state: "firing", value: 95 });
+    h.run(10 * 60_000, { serviceMetrics: { "expense-tracker": { heartbeatAgeS: 80, at } } });
+    expect(h.state("heartbeat-lost", "expense-tracker:expense-tracker-worker")).toMatchObject({ state: "firing", value: null });
+  });
+
+  it("restart loop counts restarts within 10 minutes", async () => {
+    const h = setup();
+    const restarts = (n: number) => ({ apps: { "obsy-obsy-1": { restartCount: n } } });
+    h.run(0, restarts(5));
+    h.run(60_000, restarts(6));
+    h.run(60_000, restarts(7));
+    expect(h.state("restart-loop", "obsy:obsy-obsy-1")).toMatchObject({ state: "ok", value: 2 });
+    h.run(60_000, restarts(8));
+    expect(h.state("restart-loop", "obsy:obsy-obsy-1")).toMatchObject({ state: "firing", value: 3 });
+    h.run(11 * 60_000, restarts(8));
+    h.run(15_000, restarts(8));
+    expect(h.state("restart-loop", "obsy:obsy-obsy-1")).toMatchObject({ state: "ok", value: 0 });
+  });
+
+  it("container memory uses the limit and ignores containers without one", () => {
+    const h = setup({ config: defaults({ overrides: [{ rule: "container-memory", for: null }] }) });
+    h.run(0, { apps: { "obsy-obsy-1": { memoryBytes: 950, memoryLimitBytes: 1000 }, "expense-tracker-web": { memoryBytes: 3990, memoryLimitBytes: 4000 } } });
+    expect(h.state("container-memory", "obsy:obsy-obsy-1")).toMatchObject({ state: "firing", value: 95 });
+    expect(h.state("container-memory", "expense-tracker:expense-tracker-web")).toMatchObject({ state: "ok", value: null });
+  });
+});
+
+describe("config changes", () => {
+  const withoutObsy: ServicesConfig = { version: 2, services: [testConfig.services[0]] };
+
+  it("a removed target resolves quietly and its state is deleted", async () => {
+    const h = setup();
+    h.runFor(2, { apps: { "obsy-obsy-1": { status: "offline" } } });
+    expect(await h.flush()).toEqual(["firing:service-down@obsy:obsy-obsy-1"]);
+    h.run(15_000, { config: withoutObsy });
+    expect(await h.flush()).toEqual(["firing:service-down@obsy:obsy-obsy-1"]);
+    expect(h.store.getAlertStates()).toEqual([]);
+    expect(h.store.listAlertEvents()[0]).toMatchObject({ state: "resolved", resolvedAt: h.now });
+    expect(h.engine.activeAlerts()).toEqual([]);
+  });
+
+  it("disabling a rule (override or defaults: false) resolves its alerts quietly", async () => {
+    const h = setup({ config: defaults({ overrides: [{ rule: "host-memory", for: null }] }) });
+    h.run(0, hot);
+    h.setConfig(defaults({ overrides: [{ rule: "host-memory", enabled: false }] }));
+    h.run(15_000, hot);
+    expect(h.state("host-memory", "host")).toMatchObject({ state: "ok", enabled: false, value: 95 });
+    h.setConfig(defaults({ defaults: false }));
+    h.runFor(5, { system: { diskUsedBytes: 99, diskTotalBytes: 100 } });
+    expect(await h.flush()).toEqual(["firing:host-memory@host"]);
+    expect(h.engine.status()).toMatchObject({ firing: 0, pending: 0, enabledInstances: 0 });
+  });
+
+  it("per-service overrides of threshold and for", async () => {
+    const h = setup({ config: defaults({ overrides: [{ rule: "container-memory", service: "obsy", threshold: 50, for: "30s" }] }) });
+    const apps = { apps: { "obsy-obsy-1": { memoryBytes: 600 }, "expense-tracker-web": { memoryBytes: 600 } } };
+    h.runFor(3, apps);
+    expect(await h.flush()).toEqual(["firing:container-memory@obsy:obsy-obsy-1"]);
+    expect(h.notifier.all[0]).toMatchObject({ threshold: 50, value: 60 });
+  });
+
+  it("custom rules fire like default ones", async () => {
+    const h = setup({ config: defaults({ rules: [{ id: "expense-p95", name: "Expense p95 slow", service: "expense-tracker", metric: "service.p95_ms", above: 800, for: "1m", severity: "warning" }] }) });
+    h.runFor(5, { serviceMetrics: { "expense-tracker": { p95Ms: 900 }, obsy: { p95Ms: 5000 } } });
+    expect(await h.flush()).toEqual(["firing:expense-p95@expense-tracker"]);
+    expect(h.notifier.all[0]).toMatchObject({ ruleName: "Expense p95 slow", message: "Expense Tracker: p95 response time is 900 ms (above 800 ms)", serviceId: "expense-tracker", link: "/services/expense-tracker" });
+  });
+});
+
+describe("mutes and reminders", () => {
+  it("muted instances change state and record events but send nothing", async () => {
+    const until = new Date(T0 + 3_600_000).toISOString();
+    const h = setup({ config: defaults({ overrides: [{ rule: "host-memory", for: null }], mutes: [{ rule: "host-memory", until }] }) });
+    h.run(0, hot);
+    expect(h.state("host-memory", "host")).toMatchObject({ state: "firing", muted: true });
+    expect(h.store.listAlertEvents()).toHaveLength(1);
+    h.runFor(2, cool);
+    expect(h.state("host-memory", "host")!.state).toBe("ok");
+    expect(h.store.listAlertEvents()[0].state).toBe("resolved");
+    expect(await h.flush()).toEqual([]);
+  });
+
+  it("expired mutes are ignored", async () => {
+    const h = setup({ config: defaults({ overrides: [{ rule: "host-memory", for: null }], mutes: [{ service: "host", until: new Date(T0 - 1).toISOString() }] }) });
+    h.run(0, hot);
+    expect(await h.flush()).toEqual(["firing:host-memory@host"]);
+  });
+
+  it("a mute added while firing suppresses the resolved message", async () => {
+    const h = setup({ config: defaults({ overrides: [{ rule: "host-memory", for: null }] }) });
+    h.run(0, hot);
+    h.setConfig(defaults({ overrides: [{ rule: "host-memory", for: null }], mutes: [{ rule: "host-memory", until: null, createdAt: new Date(T0 + 1).toISOString() }] }));
+    h.runFor(2, cool);
+    expect(await h.flush()).toEqual(["firing:host-memory@host"]);
+    // "Until resolved": the next episode is not muted.
+    h.run(15_000, hot);
+    expect(await h.flush()).toEqual(["firing:host-memory@host", "firing:host-memory@host"]);
+  });
+
+  it("critical alerts remind every 6 h; warnings don't; repeat null disables; reminders survive notifyResolved false", async () => {
+    const h = setup({ config: defaults({ overrides: [{ rule: "host-memory", for: null }, { rule: "host-cpu", for: null }] }) });
+    const both = { system: { memoryPercent: 95, cpuPercent: 99 } };
+    h.run(0, both);
+    h.run(6 * 3_600_000 - 1, both);
+    expect(await h.flush()).toEqual(["firing:host-memory@host", "firing:host-cpu@host"]);
+    h.run(1, both);
+    expect(await h.flush()).toEqual(["firing:host-memory@host", "firing:host-cpu@host", "reminder:host-memory@host"]);
+    expect(h.notifier.all[2].durationMs).toBe(6 * 3_600_000);
+    expect(h.store.getAlertStates().find((s) => s.ruleId === "host-memory")!.lastNotifiedAt).toBe(h.now);
+
+    h.setConfig(defaults({ overrides: [{ rule: "host-memory", for: null }, { rule: "host-cpu", for: null }], channels: { telegram: { enabled: true, repeat: null, notifyResolved: false } } }));
+    h.run(7 * 3_600_000, both);
+    h.runFor(2, cool);
+    expect(await h.flush()).toHaveLength(3);
+  });
+
+  it("a custom repeat interval is used", async () => {
+    const h = setup({ config: defaults({ overrides: [{ rule: "host-memory", for: null }], channels: { telegram: { enabled: true, repeat: "1h" } } }) });
+    h.run(0, hot);
+    h.run(3_600_000, hot);
+    h.run(1_800_000, hot);
+    h.run(1_800_000, hot);
+    expect(await h.flush()).toEqual(["firing:host-memory@host", "reminder:host-memory@host", "reminder:host-memory@host"]);
+  });
+});
+
+describe("persistence", () => {
+  it("a new engine with the same store neither re-sends nor forgets a firing alert", async () => {
+    const store = memoryStore();
+    const first = harness({ store });
+    first.run(0, hot);
+    first.runFor(20, hot);
+    expect(await first.flush()).toEqual(["firing:host-memory@host"]);
+
+    const second = harness({ store });
+    second.engine.load();
+    expect(second.engine.activeAlerts()).toEqual([expect.objectContaining({ ruleId: "host-memory", state: "firing", startedAt: T0, eventId: eventIdFor("host-memory", "host", T0) })]);
+    second.runFor(3, hot);
+    expect(await second.flush()).toEqual([]);
+    second.runFor(2, cool);
+    expect(await second.flush()).toEqual(["resolved:host-memory@host"]);
+    expect(second.notifier.all[0].eventId).toBe(first.notifier.all[0].eventId);
+    expect(store.listAlertEvents()).toEqual([expect.objectContaining({ state: "resolved" })]);
+  });
+
+  it("keeps a PENDING state across a restart", async () => {
+    const store = memoryStore();
+    const first = harness({ store });
+    first.run(0, hot);
+    const second = harness({ store });
+    second.run(5 * 60_000, hot);
+    expect(second.state("host-memory", "host")).toMatchObject({ state: "firing", since: T0 });
+  });
+
+  it("works in memory while the store cannot be opened, and catches up when it opens", async () => {
+    const store = memoryStore();
+    let fail = true;
+    const h = harness({
+      openStore: () => {
+        if (fail) throw new Error("disk full");
+        return store;
+      },
+      config: defaults({ overrides: [{ rule: "host-memory", for: null }] }),
+    });
+    h.run(0, hot);
+    expect(h.engine.status().store).toEqual({ open: false, error: "disk full" });
+    expect(await h.flush()).toEqual(["firing:host-memory@host"]);
+    fail = false;
+    h.run(5 * 60_000, hot);
+    expect(h.engine.status().store.open).toBe(true);
+    expect(store.getAlertStates()).toEqual([expect.objectContaining({ ruleId: "host-memory", state: "firing" })]);
+  });
+
+  it("ruleInstances reports effective settings, state and values", () => {
+    const h = setup({ config: defaults({ overrides: [{ rule: "host-memory", threshold: 80 }] }) });
+    h.run(0, { system: { memoryPercent: 85 } });
+    const rule = h.engine.ruleInstances().find((r) => r.id === "host-memory")!;
+    expect(rule).toMatchObject({ name: "Host RAM", source: "default", scope: "host", unit: "%", threshold: 80, for: "5m", enabled: true, thresholdEditable: true });
+    expect(rule.instances).toEqual([expect.objectContaining({ target: "host", state: "pending", value: 85, threshold: 80, forMs: 300_000, muted: false, enabled: true })]);
+    expect(h.engine.status()).toMatchObject({ evaluations: 1, pending: 1, firing: 0, instances: 19, dockerAvailable: true, notifiers: ["recording"] });
+  });
+});
+
+describe("performance", () => {
+  it("evaluates 3 services in well under 5 ms per cycle", () => {
+    const config: ServicesConfig = {
+      version: 2,
+      services: [...testConfig.services, { id: "third", name: "Third", containers: [{ name: "third-web", role: "web" }], checks: [{ id: "home", type: "http", url: "https://third.example/" }] }],
+    };
+    const h = setup();
+    const events = Array.from({ length: 200 }, (_, i) => cycle({ config, at: T0 + i * 15_000, serviceMetrics: { obsy: { reqPerMin: 3, errorRate: 0.01, p95Ms: 120 } } }));
+    const alerts = defaults();
+    h.engine.evaluate(events[0], alerts);
+    const start = performance.now();
+    for (const event of events.slice(1)) h.engine.evaluate(event, alerts);
+    const perCycle = (performance.now() - start) / (events.length - 1);
+    expect(perCycle).toBeLessThan(5);
+  });
+});
+
+describe("test notifications", () => {
+  it("are delivered straight away and report per-notifier results", async () => {
+    const h = setup();
+    const results = await h.engine.test("firing");
+    expect(results).toEqual([{ notifier: "recording", ok: true }]);
+    expect(h.notifier.all[0]).toMatchObject({ test: true, kind: "firing", ruleId: "test" });
+    h.notifier.failuresLeft = 1;
+    expect(await h.engine.test("resolved")).toEqual([{ notifier: "recording", ok: false, error: "send failed" }]);
+  });
+});
