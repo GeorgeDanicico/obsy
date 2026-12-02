@@ -1,7 +1,7 @@
-import { ComingSoon } from "@/app/components/coming-soon";
+import { SettingsView } from "@/app/components/alerts/settings-view";
 
 export const metadata = { title: "Settings — Obsy" };
 
 export default function SettingsPage() {
-  return <ComingSoon text="Retention, notification channels and access." title="Settings" />;
+  return <SettingsView />;
 }

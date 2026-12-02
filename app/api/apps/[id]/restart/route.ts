@@ -1,16 +1,14 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { getCollector } from "@/lib/collector/collector";
 import { restartApp } from "@/lib/collector/restart";
+import { checkWriteAccess } from "@/lib/auth";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
 export async function POST(request: NextRequest, context: { params: Promise<{ id: string }> }) {
-  // A custom header forces a CORS preflight, so other sites cannot trigger restarts
-  // with a plain cross-origin form POST.
-  if (request.headers.get("x-obsy-action") !== "restart") {
-    return NextResponse.json({ error: "Missing restart confirmation header" }, { status: 400 });
-  }
+  const access = checkWriteAccess(request, "restart");
+  if (!access.ok) return access.response;
 
   const { id } = await context.params;
   const result = await restartApp(id);

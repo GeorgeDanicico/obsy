@@ -222,7 +222,7 @@ export function createCollector(deps: CollectorDeps = {}) {
     };
     lastSnapshotAt = at;
     minutes.add(at, reading.rated ? reading.system : null, containers.dockerAvailable ? containers.apps : null);
-    await emit({ snapshot: latest, serviceMetrics });
+    await emit({ snapshot: latest, serviceMetrics, config });
   }
 
   async function writeHistory() {
