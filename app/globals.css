@@ -465,6 +465,8 @@ a.outline-button { text-decoration: none; }
   .al-filters { width: 100%; }.al-filters .al-field { flex: 1; }
   .al-test { justify-items: start; }
   .st-row { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+}
+
 /* Services management UI */
 .primary-button { align-items: center; background: var(--purple); border: 1px solid var(--purple); border-radius: 7px; color: #fff; cursor: pointer; display: inline-flex; font-size: 11px; font-weight: 600; gap: 8px; justify-content: center; padding: 9px 14px; text-decoration: none; }
 .primary-button:hover:not(:disabled) { background: #5f56e0; border-color: #5f56e0; }
