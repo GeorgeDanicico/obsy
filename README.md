@@ -1,8 +1,54 @@
 # Obsy
 
-Obsy is a small Next.js dashboard for VPS resources and Docker workloads. A background collector samples the host and Docker every 15 seconds into a local SQLite history; the pages read cached `/api/status` and `/api/metrics` snapshots, so opening the dashboard in several tabs costs one collection, not many. Alert rules, a Telegram channel and optional AI hooks run on the same data.
+Obsy is a small, self-hosted monitoring tool for one VPS.
+It watches the host, the Docker containers on it and the web services in these containers.
+It shows the data on a dashboard, keeps a history in SQLite, and sends alerts to Telegram.
 
-## Run locally
+```mermaid
+flowchart LR
+    VPS["VPS host<br/>CPU, RAM, disk, network"] --> Obsy
+    Docker["Docker containers<br/>state, CPU, memory, logs"] --> Obsy
+    Checks["HTTP and TCP endpoints"] --> Obsy
+    Obsy --> Dashboard["Dashboard<br/>(browser over Tailscale)"]
+    Obsy --> Telegram["Telegram alerts"]
+    Obsy --> Webhook["Webhook<br/>(optional, for AI triage)"]
+```
+
+## Features
+
+- **Status page.** One look tells you if everything is OK: overall status, services, uptime (24 h, 7 d, 30 d), 90 daily uptime bars, recent incidents.
+- **Services.** Group containers and HTTP/TCP checks into services. Add them from the UI (with Docker discovery) or in `services.json`.
+- **Host metrics.** CPU, memory, disk, network, load and top processes, with history up to 90 days.
+- **Logs.** Search `docker logs` by time, level, text or request id. Follow one container live. Request rate, error rate, p50/p95 and worker heartbeat come from the log lines.
+- **Alerts.** 12 default rules that need no configuration, plus custom rules, overrides and mutes. Notifications go to Telegram (with quiet hours), a signed webhook and the server log.
+- **Container restarts** from the UI (can be turned off).
+- **AI hooks.** A read-only API token, a webhook, and an AI token that lets an agent raise its own alerts.
+- **Small.** One Node.js process, no external database, no dependencies other than `next`, `react` and `react-dom`. Target memory use: under about 100 MB.
+
+## Documentation
+
+The full documentation is in [`docs/`](docs/README.md). It has two parts:
+
+| Part | For | Start with |
+| --- | --- | --- |
+| [Business](docs/business/) | Owners and users: what Obsy does and why | [Product overview](docs/business/01-product-overview.md) |
+| [Technical](docs/technical/) | Developers: how Obsy works inside | [Architecture](docs/technical/01-architecture.md) |
+
+Other useful documents:
+
+- [Deployment and operations](docs/technical/11-deployment-and-operations.md): install, environment variables, troubleshooting
+- [Alerting in plain words](docs/business/04-alerting.md)
+- [HTTP API reference](docs/technical/09-api-reference.md)
+- [AI monitoring hooks](docs/ai-monitoring.md)
+- [Glossary](docs/glossary.md)
+
+## Requirements
+
+- Node.js 22 or later (Obsy uses the built-in `node:sqlite`)
+- Docker, with access to `/var/run/docker.sock`
+- Tailscale, to reach the dashboard (recommended for production)
+
+## Quick start (local development)
 
 ```bash
 npm install
@@ -10,99 +56,101 @@ npm run dev
 ```
 
 Open `http://localhost:3000`.
-On first start Obsy creates its configuration in `OBSY_CONFIG_DIR` (default `~/.config/obsy`); add services in the UI or in `services.json`. To migrate an old v1 `apps.json` once, run `OBSY_APPS_CONFIG_PATH=./config/apps.json npm run dev`.
+On the first start, Obsy creates its configuration in `~/.config/obsy` (change it with `OBSY_CONFIG_DIR`).
+Add services on the **Services** page, or edit `~/.config/obsy/services.json`.
 
-## Configuration (v2)
+## Deploy on a VPS
 
-Obsy keeps its state in a user-owned directory, `~/.config/obsy` on the host, mounted read-write at `/config` in the container (`OBSY_CONFIG_DIR=/config`). Override the host path with `OBSY_CONFIG_DIR_HOST`.
+1. Make the config folder and the secrets file:
 
-```
+   ```bash
+   mkdir -p ~/.config/obsy && touch ~/.config/obsy/secrets.env && chmod 600 ~/.config/obsy/secrets.env
+   ```
+
+2. Put the secrets that you need in `secrets.env` (see [Secrets](#secrets)).
+3. Find the group id of the Docker socket. If it is not `990`, export it as `DOCKER_GID`:
+
+   ```bash
+   export DOCKER_GID=$(stat -c %g /var/run/docker.sock)
+   ```
+
+4. Build and start Obsy:
+
+   ```bash
+   docker compose up -d --build
+   ```
+
+5. Expose it on your tailnet (one time):
+
+   ```bash
+   sudo tailscale serve --bg 3001
+   ```
+
+6. Open `https://<vps>.<tailnet>.ts.net`, go to **Settings**, and click **Send test notification**.
+
+Compose binds Obsy to `127.0.0.1:3001` only, runs it as your user (`OBSY_UID:OBSY_GID`, default `1000:1000`) with a 192 MB memory limit, and mounts the host `/proc` and `/` read-only for host metrics.
+See [Deployment and operations](docs/technical/11-deployment-and-operations.md) for all details.
+
+## Configuration
+
+All state is in one folder: `~/.config/obsy` on the host, mounted at `/config` in the container.
+
+```text
 ~/.config/obsy/
-├── services.json    # what to monitor        (UI + hand-editable)
-├── alerts.json      # alert rules & channels (UI + hand-editable)
-├── secrets.env      # TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID (chmod 600, never shown in the UI)
-├── obsy.db          # SQLite: history, check results, alert events (managed by Obsy)
-└── backups/         # last 10 versions of each JSON file, written before every UI save
+├── services.json    # what to monitor (UI and hand edits)
+├── alerts.json      # alert rules, channels, mutes (UI and hand edits)
+├── secrets.env      # tokens (chmod 600, never shown in the UI)
+├── obsy.db          # SQLite history, check results, alert events (managed by Obsy)
+└── backups/         # the last 10 versions of each JSON file
 ```
 
-- `services.json` is the source of truth for monitored services. The format is documented by the example in [`config/services.example.json`](config/services.example.json): a `version: 2` document with a `services` array, where each service lists its `containers` and `checks`. Edit it by hand or through the UI; Obsy reloads it on change without a restart. An invalid edit is reported with its line number while Obsy keeps the last valid config.
-- `secrets.env` holds credentials in `KEY=value` form and must be readable only by you: `chmod 600 ~/.config/obsy/secrets.env`. Compose passes it to the container as environment variables, and it is optional. `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` are used by the Telegram alert channel; `OBSY_API_TOKEN`, `OBSY_AI_TOKEN` and `OBSY_WEBHOOK_SECRET` enable the AI hooks (below); `OBSY_OWNER_LOGIN` restricts changes to your Tailscale login.
-- **Automatic migration:** on first start, if `services.json` does not exist yet and a legacy `apps.json` is available (`/etc/obsy/apps.json` in the container), Obsy converts it into `services.json`. The old file is mounted read-only for this one release only. After the migration you can delete it and remove its mount and `OBSY_APPS_CONFIG_PATH` from `docker-compose.yml`.
+- Obsy reloads `services.json` and `alerts.json` when they change. No restart is necessary.
+- If a hand edit makes a file invalid, Obsy keeps the last valid version and shows the error (with the line number) on the Settings page.
+- [`config/services.example.json`](config/services.example.json) is an example of `services.json`.
+- The full format is in [Configuration](docs/technical/03-configuration.md).
 
-## Tailscale-only access
+### Secrets
 
-Obsy binds to `127.0.0.1:3001` on the host, so it is not reachable from the network directly. Expose it to your tailnet once, on the VPS:
+`secrets.env` holds `KEY=value` lines. All entries are optional.
 
-```bash
-sudo tailscale serve --bg 3001
-```
+| Variable | Purpose |
+| --- | --- |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Telegram alerts |
+| `OBSY_OWNER_LOGIN` | Only this Tailscale login can change Obsy |
+| `OBSY_API_TOKEN` | Read-only API token for scripts and agents |
+| `OBSY_AI_TOKEN` | Lets an agent raise and resolve AI events |
+| `OBSY_WEBHOOK_SECRET` | Signs the webhook (HMAC-SHA256) |
 
-This serves Obsy at `https://<vps>.<tailnet>.ts.net`. Obsy exposes write endpoints (config, restart, mute), so keep it reachable only over Tailscale. The API tokens grant read access (and AI events), never changes.
+After a change to `secrets.env`, recreate the container: `docker compose up -d`.
 
-## Alerts & AI hooks
+### Migration from v1
 
-Alert rules live in `alerts.json` and are edited on the Alerts page; notifications go to Telegram and, optionally, to a signed webhook. Three optional hooks let an AI agent help: a webhook for firing alerts, a read-only API token (`OBSY_API_TOKEN`) for `/api/status`, `/api/history`, `/api/alerts`, `/api/logs` and friends, and a token (`OBSY_AI_TOKEN`) that lets an agent raise its own alerts, shown with an "AI" badge. Settings, "AI & integrations", shows what is set up. See [docs/ai-monitoring.md](docs/ai-monitoring.md) for how to enable them, the webhook payload and signature check, the API with curl examples, and a suggested triage setup with its safety rules.
+If `services.json` does not exist and a v1 `apps.json` is available (`OBSY_APPS_CONFIG_PATH`, default `/etc/obsy/apps.json` in the container), Obsy converts it one time.
+After the migration, remove the `apps.json` mount and `OBSY_APPS_CONFIG_PATH` from `docker-compose.yml`.
+See [v1 migration](docs/technical/03-configuration.md#4-v1-migration).
 
-## Configure observed applications (legacy)
+## Security
 
-Legacy (v1): this section describes the old `apps.json` format. Obsy only reads it once, to migrate into `~/.config/obsy/services.json` (see above); it is not the primary configuration. `OBSY_APPS_CONFIG` and `OBSY_APPS_CONFIG_PATH` are kept for that migration only.
+- **Keep Obsy private.** It can restart containers and change its configuration. It has no login of its own. Make it reachable only through Tailscale.
+- **The Docker socket gives control over Docker.** The `:ro` mount flag does not limit the Docker API. Treat access to Obsy as access to Docker.
+- **Tokens never write.** `OBSY_API_TOKEN` can only read, and `OBSY_AI_TOKEN` can only raise and resolve AI events. Changes need the browser and the `x-obsy-action` header.
+- **Restrict changes to yourself** with `OBSY_OWNER_LOGIN`, if other people use your tailnet.
+- **Turn off restarts** with `OBSY_DISABLE_RESTART=true`, if you do not need them.
 
+See [Access and security](docs/business/05-access-and-security.md).
 
-Set `OBSY_APPS_CONFIG` to a JSON array or point `OBSY_APPS_CONFIG_PATH` at a JSON file. The file uses this shape:
+## Development
 
-```json
-[
-  {
-    "id": "web",
-    "name": "Web app",
-    "container": "my-web",
-    "port": 3000,
-    "healthUrl": "http://host.docker.internal:3000/health"
-  }
-]
-```
+| Command | Purpose |
+| --- | --- |
+| `npm run dev` | Start the development server |
+| `npm test` | Run the Vitest tests |
+| `npm run typecheck` | Type-check (run `npx next typegen` first on a fresh clone) |
+| `npm run build` | Production build (standalone output) |
 
-`healthUrl` is optional. When present, Obsy performs a short HTTP probe and marks a running container as degraded when the endpoint does not respond successfully. Without it, Docker's healthcheck (when configured) is used; a running container without a healthcheck is treated as live.
+CI runs `next typegen`, the type check and the tests on every pull request and every push to `main`.
 
-## Logs API
+> **Note:** This project uses Next.js 16, which has breaking changes compared to older versions.
+> Before you change code, read [`AGENTS.md`](AGENTS.md) and the guides in `node_modules/next/dist/docs/`.
 
-`GET /api/logs?container=<app id>` returns a container's recent log lines (newest first) by running `docker logs` through the same read-only socket, and `GET /api/logs/stream?container=<app id>` follows them as Server-Sent Events. `container` is always an app `id` (one per monitored container in `services.json`, as listed in `/api/metrics`), never a container name. `GET /api/logs?requestId=<id>` without `container` searches every configured container over the last 3 days, so list each container you want searched in the service's `containers` in `services.json` (for example a worker next to its web app).
-
-Other parameters: `since` (`15m`, `1h`, `3d`, `today`, or an ISO time with a zone; default `1h`, at most 7 days back), `until` (ISO time), `level` (lowest of `debug`, `info`, `warn`, `error`), `q` (text, at most 100 characters), `requestId`, `event`, and `limit` (default 500, at most 2000). At most 2 reads run at once (a few more wait, the rest get 429), each for at most 10 seconds, and at most 3 live tails, each for at most 15 minutes. Log lines carry user ids: keep Obsy bound to localhost or behind authentication.
-
-## Logs page
-
-`/logs` (in the sidebar, and from each container's details on the Applications tab) reads the Logs API above. Pick an app, a level, a time range (15 min, 1 hour, today, 3 days), search the text, or paste a request id (the code after `ref` in an app error message) to search every configured app over the last 3 days. Click a row to see its JSON and its spans, slowest first; a request id in a row searches for that id. The filters live in the URL, so a link to a search can be shared: `/logs?container=<app id>&since=1h&level=warn&q=text&requestId=<id>&live=1`. The Live switch follows one app's new lines (newest on top, at most 1000 kept, pause and resume available); it closes after 15 minutes, when the server ends it, or when the tab has been hidden for a minute.
-
-## Metrics from the logs
-
-`GET /api/logs/metrics` (every configured app) or `GET /api/logs/metrics?container=<app id>` computes simple numbers from the last 15 minutes of an app's lines, with one `docker logs --since 15m` read per app. The read goes through the same limits as the Logs API, one read per app runs at a time (callers that arrive together share it), and its result is kept for 30 seconds. A read that fails (Docker down, too many reads at once) gives `{ "ok": false, "error": … }` for that app, never an error for the whole reply.
-
-- **Requests** (only for apps whose lines include `request` lines; other apps show nothing): requests per minute (the 15-minute count divided by 15), error rate (status 500 or above, as a share of requests), the number of 429 responses, and p50 and p95 of `ms`, overall and per route template. Percentiles use the nearest-rank method: with `n` sorted values, the p-th percentile is the value at rank `ceil(p / 100 * n)`. Routes with fewer than 5 requests are pooled into one `other` row. An app that has written request lines since Obsy started keeps showing zeros when it is quiet.
-- **Worker heartbeat:** time since the newest `tick` line, red after 3 tick intervals (90 seconds; the worker ticks every 30 seconds). A worker is any configured app whose lines include `tick` events, so it needs to be listed among the service's containers in `services.json`. Without one, the Expense Tracker card says so instead of showing a heartbeat. A worker silent for the whole 15 minutes leaves nothing to recognise it by, so one whose id or container name contains `worker` shows a red "No tick in 15 min" instead.
-
-They show on an app's card under Applications and as a per-route table at the top of `/logs` for the selected app, and refresh every 15 seconds (a cached read is not repeated).
-
-## Restart containers
-
-The container details panel on the Applications tab has a **Restart container** button. It calls `POST /api/apps/<id>/restart`, which runs `docker restart` on the container configured for that app id; arbitrary container names are never accepted. Requests must carry the `x-obsy-action: restart` header, which stops other websites from triggering restarts through a plain cross-site form post.
-
-Set `OBSY_DISABLE_RESTART=true` to turn the action off; the button is then disabled and the endpoint answers 403.
-
-## Run in Docker
-
-The image uses Next.js standalone output, a multi-stage build, Alpine Node, and a non-root runtime user. Compose runs the container as `OBSY_UID:OBSY_GID` (default `1000:1000`) so that files in `~/.config/obsy` stay owned by you. Configuration is not baked into the image.
-
-```bash
-docker compose up --build
-```
-
-The legacy flags below only matter for the one-time migration from `apps.json`:
-
-```bash
-OBSY_APPS_CONFIG_FILE=/opt/obsy/apps.json docker compose up --build
-```
-
-If `OBSY_APPS_CONFIG_FILE` is omitted, Compose mounts `./config/apps.json` (the local default) read-only, and the migration is skipped when it is missing.
-
-The Docker socket is mounted so the collector can run `docker inspect`, `docker stats` and `docker restart`. The `:ro` flag does not restrict what the Docker API allows, so treat access to Obsy as control over Docker. The example also mounts the host's `/proc` and `/` read-only so the resource cards measure the VPS rather than only the Obsy container. Keep the dashboard on Tailscale (see above). Do not make it public without adding authentication first.
+See [Development and testing](docs/technical/12-development-and-testing.md) for the test layout, coding rules and how-to guides.
