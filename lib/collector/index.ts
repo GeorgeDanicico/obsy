@@ -4,6 +4,7 @@ export { mapServicesToApps, listApps, resolveAppId, resolveAppIdIn } from "./app
 export type { AppEntry, ResolvedApp } from "./apps";
 export { restartApp, isRestartEnabled } from "./restart";
 export type { RestartResult } from "./restart";
-export { probeHttpCheck } from "./probe";
-export type { ProbeFn } from "./probe";
+export { createCheckRunner } from "./checks";
+export type { CheckRunner, CheckRunnerDeps } from "./checks";
+export type { CheckOutcome } from "./probe";
 export type * from "./snapshot";

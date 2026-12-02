@@ -33,7 +33,7 @@ describe("default rules expansion", () => {
       rules.map((rule) => [rule.id, rule.instances.map((i) => `${i.metric} ${i.comparison} ${i.threshold} for ${i.for ?? "-"} ${i.severity}`)[0] ?? `${rule.metric}`]),
     );
     expect(summary).toMatchObject({
-      "service-down": "container.running below 1 for 15s critical",
+      "service-down": "container.up below 1 for 15s critical",
       "slow-response": "check.latency_ms above 2000 for 5m warning",
       "restart-loop": "container.restarts_10m above 2 for - critical",
       "container-memory": "container.memory.percent_of_limit above 90 for 5m warning",

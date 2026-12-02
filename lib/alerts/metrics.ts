@@ -15,6 +15,7 @@ export const METRIC_IDS = [
   "host.load1",
   "docker.available",
   "container.running",
+  "container.up",
   "container.memory.percent_of_limit",
   "container.cpu.percent",
   "container.restarts_10m",
@@ -59,6 +60,7 @@ export const METRICS: readonly MetricDefinition[] = [
   { id: "host.load1", label: "Host load (1 min)", unit: "", scope: "host", defaultComparison: "above", defaultThreshold: 4, resolveMargin: 0.2, needsDocker: false, description: "1-minute load average." },
   { id: "docker.available", max: 1, label: "Docker reachable", unit: "", scope: "host", boolean: true, defaultComparison: "below", defaultThreshold: 1, needsDocker: false, description: "1 while Obsy can talk to Docker, 0 otherwise." },
   { id: "container.running", max: 1, label: "Container running", unit: "", scope: "container", boolean: true, defaultComparison: "below", defaultThreshold: 1, needsDocker: true, description: "1 while the container runs, 0 when it is stopped or missing." },
+  { id: "container.up", max: 1, label: "Container up", unit: "", scope: "container", boolean: true, defaultComparison: "below", defaultThreshold: 1, needsDocker: true, description: "1 while the container runs and its Docker healthcheck (if any) does not report unhealthy; 0 when it is stopped, missing or unhealthy. A healthcheck still starting counts as up." },
   { id: "container.memory.percent_of_limit", max: 100, label: "Container memory (of limit)", unit: "%", scope: "container", defaultComparison: "above", defaultThreshold: 90, resolveMargin: 2, needsDocker: true, description: "Memory use as a share of the container's memory limit (unknown without a limit)." },
   { id: "container.cpu.percent", label: "Container CPU", unit: "%", scope: "container", defaultComparison: "above", defaultThreshold: 90, resolveMargin: 2, needsDocker: true, description: "CPU use of the container (100 % = one core)." },
   { id: "container.restarts_10m", label: "Restarts in 10 min", unit: "", scope: "container", defaultComparison: "above", defaultThreshold: 2, needsDocker: true, description: "How often the container restarted in the last 10 minutes." },
@@ -140,27 +142,6 @@ export class RestartHistory {
   }
 }
 
-/**
- * Until the checks job (T8) feeds results, the service's first http check is still probed by the collector
- * for the main container's "live" status. This keeps a failure streak from that, so "Service down" works.
- */
-export class FallbackCheckStreaks {
-  private readonly streaks = new Map<string, number>();
-
-  update(key: string, ok: boolean | undefined) {
-    if (ok === undefined) return;
-    this.streaks.set(key, ok ? 0 : (this.streaks.get(key) ?? 0) + 1);
-  }
-
-  get(key: string) {
-    return this.streaks.get(key);
-  }
-
-  retain(keys: ReadonlySet<string>) {
-    for (const key of this.streaks.keys()) if (!keys.has(key)) this.streaks.delete(key);
-  }
-}
-
 /** Everything a cycle offers, indexed once, plus the history the engine keeps between cycles. */
 export type MetricInput = {
   now: number;
@@ -169,35 +150,16 @@ export type MetricInput = {
   appsByContainer: ReadonlyMap<string, AppMetrics>;
   serviceMetrics: ReadonlyMap<string, ServiceLogMetrics>;
   checks: CheckResultFeed | undefined;
-  /** Fallback check results (`<serviceId>:<checkId>` → ok), only when `checks` is absent. */
-  fallbackChecks: ReadonlyMap<string, boolean>;
-  fallbackStreaks: FallbackCheckStreaks;
   restarts: RestartHistory;
 };
 
 export const checkKey = (serviceId: string, checkId: string) => `${serviceId}:${checkId}`;
 
-/** The main container's health-check result as a check result, when the collector probed it. */
-function fallbackCheckResults(config: ServicesConfig, appsByContainer: ReadonlyMap<string, AppMetrics>, dockerAvailable: boolean): Map<string, boolean> {
-  const results = new Map<string, boolean>();
-  if (!dockerAvailable) return results;
-  for (const service of config.services) {
-    const check = service.checks?.find((candidate) => candidate.type === "http");
-    if (!check || !service.containers?.length) continue;
-    // The collector probes on the main container (the first web one, else the first) while it runs.
-    const primary = service.containers.find((container) => container.role === "web") ?? service.containers[0];
-    const app = appsByContainer.get(primary.name);
-    if (!app || (app.status !== "live" && app.status !== "degraded")) continue;
-    results.set(checkKey(service.id, check.id), app.status === "live");
-  }
-  return results;
-}
-
 /**
- * Builds the input of one evaluation and advances the history (restart samples, fallback check streaks).
+ * Builds the input of one evaluation and advances the history (restart samples).
  * Call exactly once per cycle.
  */
-export function observeCycle(event: CycleEvent, now: number, restarts: RestartHistory, fallbackStreaks: FallbackCheckStreaks): MetricInput {
+export function observeCycle(event: CycleEvent, now: number, restarts: RestartHistory): MetricInput {
   const { snapshot } = event;
   const dockerAvailable = snapshot.dockerAvailable;
   const appsByContainer = new Map(snapshot.apps.map((app) => [app.container, app]));
@@ -205,14 +167,7 @@ export function observeCycle(event: CycleEvent, now: number, restarts: RestartHi
     for (const app of snapshot.apps) if (app.status !== "unknown") restarts.record(app.container, now, app.restartCount);
     restarts.retain(new Set(snapshot.apps.map((app) => app.container)));
   }
-  const fallbackChecks = event.checks ? new Map<string, boolean>() : fallbackCheckResults(event.config, appsByContainer, dockerAvailable);
-  for (const [key, ok] of fallbackChecks) fallbackStreaks.update(key, ok);
-  if (!event.checks && dockerAvailable) {
-    const keys = new Set<string>();
-    for (const service of event.config.services) for (const check of service.checks ?? []) keys.add(checkKey(service.id, check.id));
-    fallbackStreaks.retain(keys);
-  }
-  return { now, event, dockerAvailable, appsByContainer, serviceMetrics: event.serviceMetrics, checks: event.checks, fallbackChecks, fallbackStreaks, restarts };
+  return { now, event, dockerAvailable, appsByContainer, serviceMetrics: event.serviceMetrics, checks: event.checks, restarts };
 }
 
 const finite = (value: number | null | undefined): number | undefined => (typeof value === "number" && Number.isFinite(value) ? value : undefined);
@@ -229,6 +184,27 @@ function checkResult(input: MetricInput, serviceId: string, checkId: string) {
   const entry = input.checks?.get(checkKey(serviceId, checkId));
   if (!entry || input.now - entry.at > CHECK_RESULT_MAX_AGE_MS) return undefined;
   return entry;
+}
+
+/**
+ * Services whose failing checks "Service down" should not report on its own: a container of the service is not
+ * up: stopped, missing or Docker-unhealthy (its own "Service down" instance already says so; the checks then fail as a consequence), or Docker is
+ * unreachable (the one "Docker unreachable" alert covers every container-backed service, instead of one alert each).
+ * Services with checks only are never in the set.
+ */
+export function servicesDownByContainer(config: ServicesConfig, input: MetricInput): Set<string> {
+  const out = new Set<string>();
+  for (const service of config.services) {
+    const containers = service.containers ?? [];
+    if (!containers.length) continue;
+    if (!input.dockerAvailable) {
+      out.add(service.id);
+      continue;
+    }
+    const down = containers.some((container) => readMetric("container.up", { kind: "container", serviceId: service.id, container: container.name }, input)?.value === 0);
+    if (down) out.add(service.id);
+  }
+  return out;
 }
 
 /** The current value of a metric for a target; `undefined` when unknown. */
@@ -255,6 +231,9 @@ export function readMetric(metric: MetricId, target: TargetRef, input: MetricInp
         // Docker answered: a missing container ("unknown") is as down as a stopped one.
         if (!app) return undefined;
         return plain(app.status === "live" || app.status === "degraded" ? 1 : 0);
+      case "container.up":
+        if (!app) return undefined;
+        return plain((app.status === "live" || app.status === "degraded") && app.health !== "unhealthy" ? 1 : 0);
       case "container.memory.percent_of_limit": {
         if (!app || app.status === "offline" || app.status === "unknown") return undefined;
         // Without a limit, docker stats reports the host's memory as the limit.
@@ -277,30 +256,19 @@ export function readMetric(metric: MetricId, target: TargetRef, input: MetricInp
   if (target.kind === "service") return readServiceMetric(metric, target.serviceId, input);
 
   if (target.kind === "check") {
-    const key = checkKey(target.serviceId, target.checkId);
-    if (input.checks) {
-      const entry = checkResult(input, target.serviceId, target.checkId);
-      if (!entry) return undefined;
-      switch (metric) {
-        case "check.ok":
-          return plain(entry.ok ? 1 : 0);
-        case "check.consecutive_failures":
-          return plain(finite(entry.consecutiveFailures));
-        case "check.latency_ms":
-          // A failed run's latency is usually the timeout: "Service down" covers it, not "slow".
-          return plain(entry.ok ? finite(entry.latencyMs) : undefined);
-        case "check.tls_days_left":
-          return plain(finite(entry.tlsDaysLeft));
-      }
-      return undefined;
-    }
+    const entry = checkResult(input, target.serviceId, target.checkId);
+    if (!entry) return undefined;
     switch (metric) {
-      case "check.ok": {
-        const ok = input.fallbackChecks.get(key);
-        return plain(ok === undefined ? undefined : ok ? 1 : 0);
-      }
+      case "check.ok":
+        return plain(entry.ok ? 1 : 0);
       case "check.consecutive_failures":
-        return input.fallbackChecks.has(key) ? plain(input.fallbackStreaks.get(key)) : undefined;
+        return plain(finite(entry.consecutiveFailures));
+      case "check.latency_ms":
+        // Time to the response headers; null when nothing answered (a timeout is never reported as latency). A run
+        // that failed only for being slower than the check's maxResponseMs still has its latency, so "Slow responses" sees it.
+        return plain(finite(entry.latencyMs));
+      case "check.tls_days_left":
+        return plain(finite(entry.tlsDaysLeft));
     }
     return undefined;
   }

@@ -154,6 +154,21 @@ export function deleteCustomRule(config: AlertsConfig, ruleId: string): void {
   config.mutes = (config.mutes ?? []).filter((mute) => mute.rule !== ruleId);
 }
 
+// ---- services renamed in services.json ----
+
+/** Points overrides, custom rules and mutes of service `from` at `to`. Returns how many entries changed. */
+export function renameServiceReferences(config: AlertsConfig, from: string, to: string): number {
+  let changed = 0;
+  for (const list of [config.overrides, config.rules, config.mutes] as Array<Array<{ service?: string }> | undefined>) {
+    for (const entry of list ?? []) {
+      if (entry.service !== from) continue;
+      entry.service = to;
+      changed += 1;
+    }
+  }
+  return changed;
+}
+
 // ---- mutes ----
 
 export function pruneMutes(config: AlertsConfig, now: number): void {

@@ -140,6 +140,27 @@ describe("missing data and Docker", () => {
     expect(h.notifier.batches).toHaveLength(1);
   });
 
+  it("service down: a running container whose Docker healthcheck is unhealthy for two cycles is down; starting is not", async () => {
+    const h = setup();
+    h.runFor(4, { apps: { "obsy-obsy-1": { status: "degraded", health: "starting" } } });
+    expect(h.state("service-down", "obsy:obsy-obsy-1")!.state).toBe("ok");
+    const unhealthy = { apps: { "obsy-obsy-1": { status: "degraded" as const, health: "unhealthy" as const } } };
+    h.run(15_000, unhealthy);
+    expect(h.state("service-down", "obsy:obsy-obsy-1")!.state).toBe("pending");
+    h.run(15_000, unhealthy);
+    expect(await h.flush()).toEqual(["firing:service-down@obsy:obsy-obsy-1"]);
+    expect(h.notifier.all[0].message).toBe("Obsy is unhealthy (Docker healthcheck failing)");
+    h.runFor(2, { apps: { "obsy-obsy-1": { health: "healthy" } } });
+    expect(await h.flush()).toEqual(["firing:service-down@obsy:obsy-obsy-1", "resolved:service-down@obsy:obsy-obsy-1"]);
+  });
+
+  it("one Service down per outage: an unhealthy container's failing checks do not alert separately", async () => {
+    const h = setup();
+    const failing = (n: number) => ({ checks: [{ serviceId: "expense-tracker", checkId: "home", at: h.now + 15_000, ok: false, latencyMs: null, statusCode: 503, error: "503", consecutiveFailures: n }] });
+    for (let i = 1; i <= 4; i += 1) h.run(15_000, { apps: { "expense-tracker-web": { status: "degraded", health: "unhealthy" } }, ...failing(i) });
+    expect(await h.flush()).toEqual(["firing:service-down@expense-tracker:expense-tracker-web"]);
+  });
+
   it("when Docker is down only docker-unreachable fires; container alerts keep their state", async () => {
     const h = setup();
     h.runFor(2, { apps: { "obsy-obsy-1": { status: "offline" } } });
@@ -159,17 +180,6 @@ describe("missing data and Docker", () => {
     ]);
   });
 
-  it("the main container's health probe stands in for the check until check results exist", async () => {
-    const h = setup();
-    const failing = { apps: { "expense-tracker-web": { status: "degraded" as const } } };
-    h.run(0, failing);
-    expect(h.state("service-down", "expense-tracker:home")).toMatchObject({ state: "ok", value: 1 });
-    h.run(15_000, failing);
-    expect(h.state("service-down", "expense-tracker:home")).toMatchObject({ state: "firing", value: 2 });
-    expect(await h.flush()).toEqual(["firing:service-down@expense-tracker:home"]);
-    expect(h.notifier.all[0].message).toBe('Expense Tracker · check home: check "home" failed 2× in a row');
-  });
-
   it("reads check results from the feed when present", async () => {
     const h = setup();
     const feed = (latencyMs: number, consecutiveFailures = 0) => ({
@@ -178,10 +188,39 @@ describe("missing data and Docker", () => {
     h.run(15_000, feed(2500));
     expect(h.state("slow-response", "expense-tracker:home")).toMatchObject({ state: "pending", value: 2500 });
     for (let i = 0; i < 20; i += 1) h.run(15_000, feed(2500));
-    h.run(15_000, feed(5000, 2));
+    h.run(15_000, { checks: [{ ...feed(0, 2).checks[0], latencyMs: null }] });
     expect(await h.flush()).toEqual(["firing:slow-response@expense-tracker:home", "firing:service-down@expense-tracker:home"]);
-    // A failed run has no latency: the slow alert keeps its state.
+    // A timed-out run has no latency: the slow alert keeps its state.
     expect(h.state("slow-response", "expense-tracker:home")).toMatchObject({ state: "firing", value: null });
+  });
+
+  it("a run that failed only for exceeding maxResponseMs still feeds its latency to Slow responses", () => {
+    const h = setup();
+    h.run(15_000, { checks: [{ serviceId: "expense-tracker", checkId: "home", at: h.now + 15_000, ok: false, latencyMs: 3000, statusCode: 200, error: "slow: 3000 ms > 1000 ms", consecutiveFailures: 1 }] });
+    expect(h.state("slow-response", "expense-tracker:home")).toMatchObject({ state: "pending", value: 3000 });
+  });
+
+  it("one Service down per outage: a stopped container's failing checks do not alert separately", async () => {
+    const h = setup();
+    const failing = (n: number) => ({ checks: [{ serviceId: "expense-tracker", checkId: "home", at: h.now + 15_000, ok: false, latencyMs: null, statusCode: null, error: "ECONNREFUSED", consecutiveFailures: n }] });
+    const stopped = { "expense-tracker-web": { status: "offline" as const } };
+    for (let i = 1; i <= 6; i += 1) h.run(15_000, { apps: stopped, ...failing(i) });
+    expect(await h.flush()).toEqual(["firing:service-down@expense-tracker:expense-tracker-web"]);
+    // The container is back but the app still fails: now the check speaks.
+    h.runFor(2, failing(8));
+    expect(await h.flush()).toEqual(["firing:service-down@expense-tracker:expense-tracker-web", "firing:service-down@expense-tracker:home", "resolved:service-down@expense-tracker:expense-tracker-web"]);
+  });
+
+  it("while Docker is unreachable, checks of container-backed services do not alert one by one; checks-only services still do", async () => {
+    const config: ServicesConfig = { ...testConfig, services: [...testConfig.services, { id: "site", name: "Site", checks: [{ id: "home", type: "http", url: "https://site.example/" }] }] };
+    const h = setup();
+    const failing = (n: number) => ({
+      config,
+      dockerAvailable: false,
+      checks: ["expense-tracker", "site"].map((serviceId) => ({ serviceId, checkId: "home", at: h.now + 15_000, ok: false, latencyMs: null, statusCode: null, error: "ECONNREFUSED", consecutiveFailures: n })),
+    });
+    for (let i = 1; i <= 6; i += 1) h.run(15_000, failing(i));
+    expect(await h.flush()).toEqual(["firing:service-down@site:home", "firing:docker-unreachable@host"]);
   });
 
   it("error rate needs at least 20 requests in the window", async () => {

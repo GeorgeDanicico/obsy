@@ -5,7 +5,8 @@ import type { Store } from "../store/types";
 import { createCollector, summarizeServiceMetrics, type CollectorDeps } from "./collector";
 import { mapServicesToApps } from "./apps";
 import { fakeDocker, fakeHost, system, testConfig } from "./testing";
-import type { CycleEvent } from "./snapshot";
+import type { CheckRunner } from "./checks";
+import type { CheckResultFeed, CheckResultFeedEntry, CycleEvent } from "./snapshot";
 
 const T0 = Date.parse("2026-11-27T12:00:00.000Z");
 
@@ -32,11 +33,19 @@ function memoryStore() {
   return store;
 }
 
+/** A stand-in checks job: records what it is given and serves a fixed feed. */
+function fakeChecks(entries: CheckResultFeedEntry[] = []) {
+  const feed = new Map(entries.map((entry) => [`${entry.serviceId}:${entry.checkId}`, entry]));
+  return { sync: vi.fn(), start: vi.fn(), stop: vi.fn(), feed: vi.fn(() => feed as CheckResultFeed), runNow: vi.fn(), status: vi.fn() } as unknown as CheckRunner & { sync: ReturnType<typeof vi.fn>; start: ReturnType<typeof vi.fn> };
+}
+
+const homeResult = (ok: boolean): CheckResultFeedEntry => ({ serviceId: "expense-tracker", checkId: "home", at: 0, ok, consecutiveFailures: ok ? 0 : 1 });
+
 function setup(overrides: CollectorDeps = {}) {
   const docker = fakeDocker(containers);
   const { host, processes } = fakeHost();
   const store = memoryStore();
-  const probe = vi.fn(async () => true);
+  const checks = fakeChecks();
   const readLogMetrics = vi.fn(async (ids: string[]): Promise<AppLogMetrics[]> =>
     ids.map((id) =>
       id === "expense-tracker-worker"
@@ -48,7 +57,7 @@ function setup(overrides: CollectorDeps = {}) {
   const collector = createCollector({
     runDocker: docker.run,
     host,
-    probe,
+    checks,
     getConfig: async () => testConfig,
     ensureConfig: async () => ({ created: false }),
     configStatus: () => ({ path: "/tmp/services.json", loadedAt: null }),
@@ -59,7 +68,7 @@ function setup(overrides: CollectorDeps = {}) {
     log,
     ...overrides,
   });
-  return { collector, docker, processes, store, probe, readLogMetrics, log };
+  return { collector, docker, processes, store, checks, readLogMetrics, log };
 }
 
 describe("collector snapshot", () => {
@@ -82,16 +91,36 @@ describe("collector snapshot", () => {
     expect(a.apps[2]).toMatchObject({ health: "healthy", restartCount: 2, cpuPercent: 1.5, memoryBytes: 100 * 1024 ** 2, image: "obsy-obsy-1:latest" });
   });
 
-  it("uses the main container's http check for live/degraded, and Docker state for the rest", async () => {
-    const probe = vi.fn(async () => false);
+  it("uses the main container's latest http check result for live/degraded, and Docker state for the rest", async () => {
+    const checks = fakeChecks([homeResult(false)]);
     const docker = fakeDocker({ "expense-tracker-web": { running: true }, "expense-tracker-worker": { running: false }, "obsy-obsy-1": { running: true, health: "unhealthy" } });
-    const { collector } = setup({ probe, runDocker: docker.run });
+    const { collector } = setup({ checks, runDocker: docker.run });
     const metrics = await collector.getMetrics();
     expect(metrics.apps.map((app) => app.status)).toEqual(["degraded", "offline", "degraded"]);
-    expect(probe).toHaveBeenCalledTimes(1);
-    expect(probe.mock.calls[0]).toEqual([expect.objectContaining({ id: "home" })]);
+    // The collector hands the config to the checks job and makes no probe of its own.
+    expect(checks.sync).toHaveBeenCalledWith(testConfig);
     // Only running containers are asked for stats.
     expect(docker.calls.find((args) => args[0] === "stats")?.slice(-2)).toEqual(["expense-tracker-web", "obsy-obsy-1"]);
+  });
+
+  it("a passing check keeps the container live, and no result yet falls back to Docker state", async () => {
+    const passing = setup({ checks: fakeChecks([homeResult(true)]) });
+    expect((await passing.collector.getMetrics()).apps[0].status).toBe("live");
+    const none = setup();
+    expect((await none.collector.getMetrics()).apps[0].status).toBe("live");
+  });
+
+  it("passes the check feed to cycle listeners and starts/stops the checks job with the collector", async () => {
+    const checks = fakeChecks([homeResult(true)]);
+    const { collector } = setup({ checks });
+    const listener = vi.fn();
+    collector.onCycle(listener);
+    await collector.refresh();
+    expect(listener.mock.calls[0][0].checks.get("expense-tracker:home")).toMatchObject({ ok: true });
+    collector.start();
+    expect(checks.start).toHaveBeenCalledTimes(1);
+    collector.stop();
+    expect(checks.stop).toHaveBeenCalledTimes(1);
   });
 
   it("shows apps as unknown when Docker is down, and a missing container as not found", async () => {

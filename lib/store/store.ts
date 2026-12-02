@@ -380,6 +380,15 @@ function createStore(db: DatabaseSync, filePath: string, inMemory: boolean): Sto
       return out;
     },
 
+    queryRecentCheckOutcomes({ serviceId, checkId, since, limit }) {
+      return all(`SELECT ts, ok FROM check_results WHERE service_id = :sid AND check_id = :cid AND ts >= :since ORDER BY ts DESC LIMIT :limit`, {
+        sid: serviceId,
+        cid: checkId,
+        since,
+        limit: Math.max(1, Math.floor(limit)),
+      }).map((r) => ({ ts: Number(r.ts), ok: Number(r.ok) === 1 }));
+    },
+
     queryLatestCheckResults(serviceId) {
       const rows = all(
         `SELECT c.* FROM check_results c WHERE c.service_id = :sid AND c.ts = (

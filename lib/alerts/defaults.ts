@@ -12,9 +12,17 @@ export type PartFilter = {
   service?: (service: Service) => boolean;
 };
 
-export type MessageInput = { targetLabel: string; value: number | null; threshold: number; unit: string; checkId?: string };
+export type MessageInput = {
+  targetLabel: string;
+  value: number | null;
+  threshold: number;
+  unit: string;
+  checkId?: string;
+  /** Container targets: the container is running but Docker reports its healthcheck unhealthy. */
+  unhealthy?: boolean;
+};
 
-/** One condition of a rule. Most rules have one; "Service down" has two (container running, check failing). */
+/** One condition of a rule. Most rules have one; "Service down" has two (container up, check failing). */
 export type RulePart = {
   metric: MetricId;
   comparison: Comparison;
@@ -48,8 +56,14 @@ export const DEFAULT_RULES: readonly DefaultRule[] = [
     severity: "critical",
     thresholdEditable: false,
     parts: [
-      // Two collector cycles (15 s apart) in a row.
-      { metric: "container.running", comparison: "below", threshold: 1, for: "15s", message: ({ targetLabel }) => `${targetLabel} is not running` },
+      // Stopped, missing or Docker-unhealthy for two collector cycles (15 s apart) in a row.
+      {
+        metric: "container.up",
+        comparison: "below",
+        threshold: 1,
+        for: "15s",
+        message: ({ targetLabel, unhealthy }) => (unhealthy ? `${targetLabel} is unhealthy (Docker healthcheck failing)` : `${targetLabel} is not running`),
+      },
       // Two failed runs of the check in a row.
       {
         metric: "check.consecutive_failures",

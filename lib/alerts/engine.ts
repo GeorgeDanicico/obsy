@@ -13,7 +13,7 @@ import { tryParseDuration } from "../config/types";
 import type { CycleEvent } from "../collector/snapshot";
 import type { Store } from "../store/types";
 import { resolveAlertsConfig, type AlertsConfig, type ResolvedAlertsConfig } from "./config";
-import { FallbackCheckStreaks, metricDefinition, observeCycle, readMetric, RestartHistory, type MetricId, type Reading } from "./metrics";
+import { metricDefinition, observeCycle, readMetric, RestartHistory, servicesDownByContainer, type MetricId, type MetricInput, type Reading } from "./metrics";
 import type { NotificationQueue, DeliveryResult } from "./queue";
 import { expandRules, HOST_TARGET, instanceKey, isMuted, type ExpandedRule, type RuleInstance } from "./rules";
 import type { AlertNotification, Comparison, InstanceState, NotificationKind, Severity } from "./types";
@@ -140,7 +140,6 @@ export function createAlertEngine(deps: AlertEngineDeps) {
   const tracked = new Map<string, Tracked>();
   const lastValues = new Map<string, number | null>();
   const restarts = new RestartHistory();
-  const fallbackStreaks = new FallbackCheckStreaks();
 
   let store: AlertStore | null = null;
   let storeError: string | null = null;
@@ -153,6 +152,8 @@ export function createAlertEngine(deps: AlertEngineDeps) {
   let lastEvaluationMs: number | null = null;
   let lastError: EngineStatus["lastError"] = null;
   let dockerAvailable: boolean | null = null;
+  /** The latest cycle's input: messages say whether a down container is stopped or unhealthy. */
+  let currentInput: MetricInput | null = null;
 
   // ---- persistence ----
 
@@ -229,7 +230,9 @@ export function createAlertEngine(deps: AlertEngineDeps) {
   function describe(instance: RuleInstance, value: number | null): string {
     const metric = metricDefinition(instance.metric);
     const checkId = instance.ref.kind === "check" ? instance.ref.checkId : undefined;
-    if (instance.message) return instance.message({ targetLabel: instance.targetLabel, value, threshold: instance.threshold, unit: metric.unit, ...(checkId ? { checkId } : {}) });
+    const app = instance.ref.kind === "container" ? currentInput?.appsByContainer.get(instance.ref.container) : undefined;
+    const unhealthy = app !== undefined && app.status !== "offline" && app.status !== "unknown" && app.health === "unhealthy";
+    if (instance.message) return instance.message({ targetLabel: instance.targetLabel, value, threshold: instance.threshold, unit: metric.unit, ...(checkId ? { checkId } : {}), ...(unhealthy ? { unhealthy } : {}) });
     return `${instance.targetLabel}: ${metric.label} is ${formatValue(value, metric.unit)} (${instance.comparison} ${formatValue(instance.threshold, metric.unit)})`;
   }
 
@@ -371,9 +374,11 @@ export function createAlertEngine(deps: AlertEngineDeps) {
       try {
         ensureStore();
         const { resolved, rules } = expand(event.config, alerts, event.snapshot.hostname);
-        const input = observeCycle(event, at, restarts, fallbackStreaks);
+        const input = observeCycle(event, at, restarts);
+        currentInput = input;
         dockerAvailable = input.dockerAvailable;
         const live = new Set<string>();
+        const coveredByContainer = servicesDownByContainer(event.config, input);
         for (const rule of rules) {
           for (const instance of rule.instances) {
             const reading = readMetric(instance.metric, instance.ref, input);
@@ -382,6 +387,8 @@ export function createAlertEngine(deps: AlertEngineDeps) {
             live.add(instance.key);
             // Missing data (and anything read through Docker while it is down) never changes state.
             if (!reading || (metricDefinition(instance.metric).needsDocker && !input.dockerAvailable)) continue;
+            // One "Service down" per outage: while a container of the service is down (or Docker is), its checks hold their state.
+            if (instance.ruleId === "service-down" && instance.source === "default" && instance.ref.kind === "check" && instance.serviceId !== undefined && coveredByContainer.has(instance.serviceId)) continue;
             step(instance, reading, at, resolved, event.config);
           }
         }
