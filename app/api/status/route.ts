@@ -1,3 +1,4 @@
+import { checkReadAccess } from "@/lib/auth";
 import { NextResponse } from "next/server";
 import { buildStatus, defaultStatusDeps } from "@/lib/status";
 
@@ -6,7 +7,9 @@ export const runtime = "nodejs";
 
 const headers = { "Cache-Control": "no-store" };
 
-export async function GET() {
+export async function GET(request: Request) {
+  const access = checkReadAccess(request);
+  if (!access.ok) return access.response;
   try {
     return NextResponse.json(await buildStatus(defaultStatusDeps()), { headers });
   } catch {

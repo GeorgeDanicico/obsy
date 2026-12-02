@@ -51,6 +51,7 @@ export function minutesOfDay(ms: number, timezone?: string): number {
 const SEVERITY_ICON: Record<Severity, string> = { critical: "🔴", warning: "🟠", info: "🔵" };
 
 function title(n: AlertNotification): string {
+  if (n.source === "ai") return `🤖 ${n.ruleName}`;
   if (n.ruleId === "service-down" && n.serviceName) return n.kind === "resolved" ? `${n.targetLabel} is back up` : `${n.targetLabel} is down`;
   return `${n.targetLabel}: ${n.ruleName}`;
 }
@@ -83,7 +84,7 @@ function compactLine(n: AlertNotification, options: FormatOptions): string {
   const clock = formatClock(n.kind === "resolved" ? n.at : n.startedAt, options.timezone);
   if (n.kind === "resolved") return `✅ ${escapeHtml(title(n))} (${formatDuration(n.durationMs)}) · ${clock}`;
   const icon = n.kind === "reminder" ? "🔁" : SEVERITY_ICON[n.severity];
-  return `${icon} <b>${escapeHtml(title(n))}</b> — ${escapeHtml(n.message)} · ${clock}`;
+  return `${icon} <b>${escapeHtml(title(n))}</b> — ${escapeHtml(clip(n.message, COMPACT_MESSAGE))} · ${clock}`;
 }
 
 /** Fits header + lines + optional footer into the Telegram limit, replacing the lines that do not fit by "… and N more". */
@@ -97,8 +98,18 @@ function fit(header: string, lines: string[], footer: string | null): string {
     const text = build(shown);
     if (text.length <= TELEGRAM_LIMIT) return text;
   }
-  return build(0).slice(0, TELEGRAM_LIMIT);
+  return cutHtml(build(0), TELEGRAM_LIMIT);
 }
+
+/** Cuts escaped HTML to `max` characters without splitting an entity such as `&amp;` (Telegram rejects that). */
+export function cutHtml(text: string, max: number): string {
+  if (text.length <= max) return text;
+  return `${text.slice(0, max - 1).replace(/&[#a-zA-Z0-9]*$/, "")}…`;
+}
+
+/** Shortens raw text (before escaping) to `max` characters. */
+const clip = (text: string, max: number) => (text.length <= max ? text : `${text.slice(0, max - 1)}…`);
+const COMPACT_MESSAGE = 300;
 
 const orderRank = (n: AlertNotification) => (n.kind === "resolved" ? 1 : 0);
 

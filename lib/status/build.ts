@@ -201,7 +201,7 @@ export async function buildStatus(deps: StatusDeps): Promise<StatusResponse> {
 
   const incidents: IncidentSummary[] = store
     ? safely([], () => store.listAlertEvents({ limit: 10 })).map((e) => ({
-        id: e.id, ruleId: e.ruleId, target: e.target, severity: e.severity, state: e.state, message: e.message, startedAt: e.startedAt, resolvedAt: e.resolvedAt,
+        id: e.id, ruleId: e.ruleId, target: e.target, severity: e.severity, state: e.state, message: e.message, source: e.source, startedAt: e.startedAt, resolvedAt: e.resolvedAt,
       }))
     : [];
 

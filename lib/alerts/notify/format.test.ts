@@ -87,3 +87,25 @@ describe("formatQuietSummary", () => {
     expect(text).toContain("Resolved overnight (1): Wiki (Slow responses)");
   });
 });
+
+describe("long AI-raised text", () => {
+  // An AI event message can be 2000 characters; "&" and "<" grow five- and four-fold when escaped.
+  const ai = (message: string, eventId = "e1"): AlertNotification => ({ ...base, eventId, source: "ai", ruleId: "ai", ruleName: "Disk trend", message });
+  const openEntity = /&[#a-zA-Z0-9]*(?![#a-zA-Z0-9;])/;
+
+  it("never cuts an HTML entity in half when a single message is too long", () => {
+    for (let pad = 0; pad < 6; pad += 1) {
+      const text = formatBatch([ai("x".repeat(pad) + "&".repeat(2000 - pad))], { hostname: "vps" });
+      expect(text.length).toBeLessThanOrEqual(4096);
+      expect(text.replace(/&(amp|lt|gt);/g, "")).not.toMatch(openEntity);
+      expect(text).toContain("🤖 Disk trend");
+    }
+  });
+
+  it("shortens each line of a batch so long messages do not hide every alert", () => {
+    const text = formatBatch([ai("<".repeat(2000), "a"), ai("<".repeat(2000), "b"), ai("<".repeat(2000), "c")], { hostname: "vps" });
+    expect(text.length).toBeLessThanOrEqual(4096);
+    expect(text).not.toContain("more");
+    expect(text.match(/🤖 Disk trend/g)).toHaveLength(3);
+  });
+});

@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { splitAiMessage } from "@/lib/alerts/integrations";
 import type { CollectorSummary, IncidentSummary, ServiceReport, StatusResponse } from "@/lib/status/types";
 import { Icon } from "../icons";
 import { fmtClock, fmtDay } from "../charts";
@@ -22,20 +23,21 @@ export function AlertsStrip({ incidents }: { incidents: IncidentSummary[] }) {
   const firing = incidents.filter((i) => i.state === "firing");
   if (!firing.length) return null;
   return <section className="alert-strip" aria-label="Active alerts"><div className="alert-strip-title"><Icon name="alert" size={16} />{firing.length} active alert{firing.length === 1 ? "" : "s"}</div>
-    {firing.map((i) => <div className="alert-strip-item" key={i.id}><strong>{i.target}</strong><span>{i.message}</span><small>since {fmtClock(i.startedAt)} · {formatSpan(Date.now() - i.startedAt)}</small></div>)}
+    {firing.map((i) => <div className="alert-strip-item" key={i.id}><strong>{i.source === "ai" ? <><span className="ai-badge">AI</span>{splitAiMessage(i.message).title}</> : i.target}</strong><span>{i.source === "ai" ? splitAiMessage(i.message).message : i.message}</span><small>since {fmtClock(i.startedAt)} · {formatSpan(Date.now() - i.startedAt)}</small></div>)}
   </section>;
 }
 
 const when = (ts: number) => (Date.now() - ts > 86_400_000 ? `${fmtDay(ts)} ${fmtClock(ts)}` : fmtClock(ts));
 
 export function Incidents({ incidents, services }: { incidents: IncidentSummary[]; services: ServiceReport[] }) {
-  const name = (target: string) => services.find((s) => s.id === target || target.startsWith(`${s.id}:`))?.name ?? target;
+  const name = (target: string) => target.split(":")[0] === "host" ? "Host" : services.find((s) => s.id === target || target.startsWith(`${s.id}:`))?.name ?? target;
   return <section className="panel"><div className="panel-heading"><div><h2>Recent incidents</h2><p>The last 10 alert events</p></div></div>
     {incidents.length ? <div className="incident-list">{incidents.map((i) => {
       const firing = i.state === "firing";
+      const ai = i.source === "ai" ? splitAiMessage(i.message) : null;
       return <div className="incident-row" key={i.id}>
         <span className={`ch-dot-status ${firing ? "ch-dot-down" : "ch-dot-up"}`} style={{ height: 8, width: 8 }} />
-        <div className="incident-main"><strong>{name(i.target)}</strong><span>{i.message}</span></div>
+        <div className="incident-main"><strong>{ai ? <><span className="ai-badge">AI</span>{ai.title}</> : name(i.target)}</strong><span>{ai ? `${name(i.target)}${ai.message ? ` · ${ai.message}` : ""}` : i.message}</span></div>
         <div className="incident-time">{firing ? <span className="text-bad">firing · {formatSpan(Date.now() - i.startedAt)}</span> : <span>{formatSpan((i.resolvedAt ?? i.startedAt) - i.startedAt)} · resolved {when(i.resolvedAt ?? i.startedAt)}</span>}<small>started {when(i.startedAt)}</small></div>
       </div>;
     })}</div> : <div className="notice"><div className="notice-icon"><Icon name="check" size={18} /></div><div><strong>No incidents recorded</strong><p>Alert events appear here when a service goes down or an alert fires.</p></div></div>}

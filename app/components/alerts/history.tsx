@@ -1,5 +1,6 @@
 "use client";
 
+import { splitAiMessage } from "@/lib/alerts/integrations";
 import { formatSpan } from "@/app/components/format";
 import { formatValue, type AlertsBody } from "./api";
 import { SeverityChip } from "./chips";
@@ -21,13 +22,13 @@ export function IncidentHistory({ body, filters, onFilters }: { body: AlertsBody
     {body.eventsError ? <div className="detail-error">{body.eventsError}</div> : null}
     {body.events.length === 0 ? <div className="al-empty">No alert events{filters.service || filters.state ? " match these filters" : " yet"}.</div> : <div className="al-history">
       <div className="al-history-row al-history-header"><span>Alert</span><span>Started</span><span>Duration</span><span>Resolved</span><span>State</span></div>
-      {body.events.map((event) => <div className="al-history-row" key={event.id}>
-        <div className="al-h-main"><div><SeverityChip severity={event.severity} /> <strong>{event.ruleName}</strong></div><span>{event.targetLabel}{event.value !== null && event.threshold !== null ? ` · ${formatValue(event.value, metricUnit(event.ruleId))} vs ${formatValue(event.threshold, metricUnit(event.ruleId))}` : ""}</span></div>
+      {body.events.map((event) => { const ai = event.source === "ai" ? splitAiMessage(event.message) : null; return <div className="al-history-row" key={event.id}>
+        <div className="al-h-main"><div><SeverityChip severity={event.severity} /> {ai ? <span className="ai-badge">AI</span> : null}<strong>{ai ? ai.title : event.ruleName}</strong></div><span>{event.targetLabel}{ai?.message ? ` · ${ai.message}` : ""}{event.value !== null && event.threshold !== null ? ` · ${formatValue(event.value, metricUnit(event.ruleId))} vs ${formatValue(event.threshold, metricUnit(event.ruleId))}` : ""}</span></div>
         <span data-label="Started">{time(event.startedAt)}</span>
         <span data-label="Duration">{formatSpan((event.resolvedAt ?? body.now) - event.startedAt)}{event.resolvedAt === null ? "+" : ""}</span>
         <span data-label="Resolved">{event.resolvedAt === null ? "—" : time(event.resolvedAt)}</span>
         <span className={`al-chip ${event.state === "firing" ? "al-firing" : "al-ok"}`}>{event.state}</span>
-      </div>)}
+      </div>; })}
     </div>}
   </section>;
 }

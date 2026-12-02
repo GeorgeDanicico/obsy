@@ -130,6 +130,16 @@ describe("TelegramNotifier", () => {
       expect(timers[0].ms).toBe(30 * 60_000); // re-checked every 30 min until the window ends
     });
 
+    it("holds every AI event raised without a dedupeKey, not only the last (they share rule and target)", async () => {
+      const { notifier } = make(okFetch(), { channel: quiet });
+      const ai = (eventId: string, ruleName: string) => n({ eventId, ruleId: "ai", source: "ai", target: "host", targetLabel: "Host", ruleName, message: ruleName });
+      await notifier.deliver([ai("ai-1", "Disk trend")]);
+      await notifier.deliver([ai("ai-2", "Memory creep")]);
+      expect(notifier.status().heldCount).toBe(2);
+      await notifier.deliver([{ ...ai("ai-1", "Disk trend"), kind: "resolved" }]);
+      expect(notifier.status().heldCount).toBe(1);
+    });
+
     it("sends one summary at the end of the window (timer) and drops resolved ones into one line", async () => {
       const f = okFetch();
       let now = T;

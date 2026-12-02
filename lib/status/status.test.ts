@@ -163,6 +163,7 @@ describe("buildStatus", () => {
     expect(status.services[1].logMetrics).toEqual({ reqPerMin: 5, errorRate: 0.1, p95: 80, heartbeatAgeS: 3, heartbeatStale: false, at: NOW });
     expect(status.services[0].logMetrics).toBeNull();
     expect(status.incidents.map((e) => e.id)).toEqual(["e1"]);
+    expect(status.incidents[0].source).toBe("s");
   });
 });
 

@@ -51,7 +51,8 @@ async function defaultChannel(): Promise<ChannelSettings> {
   }
 }
 
-const key = (n: AlertNotification) => `${n.ruleId}@${n.target}`;
+// AI events raised without a dedupeKey share rule ("ai") and target, so each is its own event.
+const key = (n: AlertNotification) => (n.source === "ai" ? `ai#${n.eventId}` : `${n.ruleId}@${n.target}`);
 const resolvedName = (n: AlertNotification) => n.targetLabel + (n.ruleId === "service-down" ? "" : ` (${n.ruleName})`);
 
 function parseClock(text: string): number | null {

@@ -80,6 +80,8 @@ export type IncidentSummary = {
   severity: string;
   state: string;
   message: string;
+  /** "ai" for events raised through POST /api/alerts/events; the stored message is then "title\nmessage". */
+  source: string;
   startedAt: number;
   resolvedAt: number | null;
 };

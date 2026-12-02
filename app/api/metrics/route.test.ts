@@ -33,7 +33,7 @@ afterEach(() => {
 describe("GET /api/metrics", () => {
   it("collects a snapshot when there is none yet and returns the DashboardMetrics shape", async () => {
     const { collector, docker } = install();
-    const response = await GET();
+    const response = await GET(new Request("http://obsy.test/api/metrics"));
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toContain("no-store");
     const body = await response.json();
@@ -50,13 +50,13 @@ describe("GET /api/metrics", () => {
 
     // A second request is served from the snapshot.
     const inspects = docker.calls.filter((args) => args[0] === "inspect").length;
-    await GET();
+    await GET(new Request("http://obsy.test/api/metrics"));
     expect(docker.calls.filter((args) => args[0] === "inspect").length).toBe(inspects);
   });
 
   it("answers 503 when no snapshot could be collected", async () => {
     install({ getConfig: vi.fn(async () => { throw new Error("broken"); }) });
-    const response = await GET();
+    const response = await GET(new Request("http://obsy.test/api/metrics"));
     expect(response.status).toBe(503);
     expect(await response.json()).toEqual({ error: "Metrics are temporarily unavailable" });
   });

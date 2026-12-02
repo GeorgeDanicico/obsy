@@ -9,6 +9,7 @@ import { getAlertsConfig, getAlertsConfigStatus, type AlertsConfig } from "./con
 import { createAlertEngine, type AlertEngine, type EngineStatus } from "./engine";
 import { LogNotifier } from "./notify/log";
 import { TelegramNotifier } from "./notify/telegram";
+import { WebhookNotifier } from "./notify/webhook";
 import { createNotificationQueue } from "./queue";
 import type { Notifier } from "./types";
 
@@ -16,10 +17,12 @@ export type AlertRuntime = Omit<AlertEngine, "status"> & {
   /** Subscribes to the collector (idempotent). */
   start(collector?: Collector): void;
   stop(): void;
-  /** Replaces the notifiers (default: log + Telegram). */
+  /** Replaces the notifiers (default: log + Telegram + webhook). */
   setNotifiers(notifiers: readonly Notifier[]): void;
   /** The Telegram notifier, for the Settings page (status, verify). */
   telegram: TelegramNotifier;
+  /** The webhook notifier, for the Settings page. */
+  webhook: WebhookNotifier;
   status(): EngineStatus & { started: boolean; config: ReturnType<typeof getAlertsConfigStatus> };
 };
 
@@ -27,7 +30,8 @@ const globalForAlerts = globalThis as typeof globalThis & { __obsyAlertEngine?: 
 
 function createRuntime(): AlertRuntime {
   const telegram = new TelegramNotifier();
-  const queue = createNotificationQueue({ notifiers: [new LogNotifier(), telegram] });
+  const webhook = new WebhookNotifier();
+  const queue = createNotificationQueue({ notifiers: [new LogNotifier(), telegram, webhook] });
   const engine = createAlertEngine({ queue, openStore: () => getStore(path.join(configDir(), "obsy.db")) });
   let unsubscribe: (() => void) | null = null;
   let lastConfig: AlertsConfig | null = null;
@@ -35,6 +39,7 @@ function createRuntime(): AlertRuntime {
   return {
     ...engine,
     telegram,
+    webhook,
     start(collector = getCollector()) {
       if (unsubscribe) return;
       engine.load();

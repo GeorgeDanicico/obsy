@@ -8,7 +8,7 @@ import { tryParseDuration, type ValidationResult } from "../config/types";
 import { ID_PATTERN } from "../config/validate";
 import { DEFAULT_RULE_IDS, DEFAULT_RULES, FIXED_THRESHOLD_RULE_IDS } from "./defaults";
 import { isMetricId, METRICS_BY_ID, type MetricId } from "./metrics";
-import { SEVERITIES, type Severity } from "./types";
+import { SEVERITIES, type NotificationKind, type Severity } from "./types";
 
 export const ALERTS_FILE = "alerts.json";
 export const DEFAULT_REPEAT = "6h";
@@ -26,6 +26,34 @@ export type TelegramChannel = {
   /** Re-notify critical alerts while they keep firing (default "6h"); null turns reminders off. */
   repeat?: string | null;
 };
+
+export type WebhookChannel = {
+  enabled: boolean;
+  /** http(s) URL that receives a signed JSON POST per notification batch. */
+  url: string;
+  /** Which notification kinds are sent (default firing + resolved). */
+  events?: NotificationKind[];
+  /** Request timeout (default 10000). */
+  timeoutMs?: number;
+};
+
+/** The webhook URL's origin only: its path, query and user info may hold a secret. */
+export function webhookOrigin(url: string | undefined): string | null {
+  try {
+    return url ? new URL(url).origin : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A copy of the config for API answers: the webhook URL is cut to its origin (alerts.json keeps the full URL). */
+export function redactAlertsConfig<T extends AlertsConfig>(config: T): T {
+  const webhook = config.channels?.webhook;
+  if (!webhook || typeof webhook.url !== "string") return config;
+  return { ...config, channels: { ...config.channels, webhook: { ...webhook, url: webhookOrigin(webhook.url) ?? "" } } };
+}
+
+export const WEBHOOK_EVENTS: readonly NotificationKind[] = ["firing", "resolved", "reminder"];
 
 export type AlertOverride = {
   /** A default rule id (e.g. "host-memory") or a custom rule id. */
@@ -70,7 +98,7 @@ export type AlertsConfig = {
   version: 2;
   /** The built-in rules (section 5 of the plan); false turns all of them off. Default true. */
   defaults?: boolean;
-  channels?: { telegram?: TelegramChannel };
+  channels?: { telegram?: TelegramChannel; webhook?: WebhookChannel };
   overrides?: AlertOverride[];
   rules?: CustomRule[];
   mutes?: AlertMute[];
@@ -177,9 +205,35 @@ function checkArray(value: unknown, path: string, errors: Errors): value is unkn
   return true;
 }
 
+function checkWebhook(webhook: unknown, errors: Errors) {
+  const path = "channels.webhook";
+  if (!isObject(webhook)) return void errors.push(`${path}: must be an object`);
+  rejectUnknownKeys(webhook, ["enabled", "url", "events", "timeoutMs"], path, errors);
+  checkBoolean(webhook.enabled, `${path}.enabled`, errors);
+  let urlOk = false;
+  if (typeof webhook.url === "string") {
+    try {
+      const parsed = new URL(webhook.url);
+      urlOk = parsed.protocol === "http:" || parsed.protocol === "https:";
+    } catch {
+      urlOk = false;
+    }
+  }
+  if (!urlOk) errors.push(`${path}.url: must be an http:// or https:// URL`);
+  if (webhook.events !== undefined) {
+    if (!Array.isArray(webhook.events) || webhook.events.length === 0 || webhook.events.some((e) => !WEBHOOK_EVENTS.includes(e as NotificationKind))) {
+      errors.push(`${path}.events: must be a non-empty array of ${WEBHOOK_EVENTS.map((e) => `"${e}"`).join(", ")}`);
+    }
+  }
+  if (webhook.timeoutMs !== undefined && (typeof webhook.timeoutMs !== "number" || !Number.isInteger(webhook.timeoutMs) || webhook.timeoutMs < 1000 || webhook.timeoutMs > 60000)) {
+    errors.push(`${path}.timeoutMs: must be a whole number of milliseconds between 1000 and 60000`);
+  }
+}
+
 function checkChannels(value: unknown, errors: Errors) {
   if (!isObject(value)) return void errors.push("channels: must be an object");
-  rejectUnknownKeys(value, ["telegram"], "channels", errors);
+  rejectUnknownKeys(value, ["telegram", "webhook"], "channels", errors);
+  if (value.webhook !== undefined) checkWebhook(value.webhook, errors);
   if (value.telegram === undefined) return;
   const telegram = value.telegram;
   const path = "channels.telegram";

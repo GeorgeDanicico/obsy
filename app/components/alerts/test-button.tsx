@@ -7,7 +7,7 @@ import { write } from "./api";
 type TestBody = { results: { notifier: string; ok: boolean; error?: string }[]; telegram: { configured: boolean; enabled: boolean } };
 
 /** "Send test notification": shows what each notifier answered; "ok" while Telegram is off or unset is explained. */
-export function TestNotification({ onDone }: { onDone?: () => void }) {
+export function TestNotification({ onDone, perNotifier }: { onDone?: () => void; perNotifier?: boolean }) {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
 
@@ -19,6 +19,10 @@ export function TestNotification({ onDone }: { onDone?: () => void }) {
     onDone?.();
     if (!result.ok) return setMessage({ tone: "error", text: result.error });
     const { results, telegram } = result.data;
+    if (perNotifier) {
+      const text = results.map((r) => `${r.notifier}: ${r.ok ? "ok" : r.error ?? "failed"}`).join(" · ");
+      return setMessage({ tone: results.every((r) => r.ok) ? "ok" : "error", text });
+    }
     const failed = results.filter((r) => !r.ok);
     if (failed.length) return setMessage({ tone: "error", text: failed.map((r) => `${r.notifier}: ${r.error ?? "failed"}`).join(" · ") });
     if (!telegram.configured) return setMessage({ tone: "error", text: "Telegram is not configured, so nothing was sent to your phone (the test only reached the Obsy log)." });

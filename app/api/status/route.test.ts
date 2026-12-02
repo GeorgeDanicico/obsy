@@ -39,7 +39,7 @@ afterEach(() => {
 describe("GET /api/status", () => {
   it("collects one snapshot if needed, then serves the cache", async () => {
     const docker = install();
-    const response = await GET();
+    const response = await GET(new Request("http://obsy.test/api/status"));
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toBe("no-store");
     const body = await response.json();
@@ -49,14 +49,14 @@ describe("GET /api/status", () => {
     expect(body.collector.store.open).toBe(true);
     expect(Object.keys(body).sort()).toEqual(["collector", "counts", "dockerAvailable", "generatedAt", "host", "hostname", "incidents", "overall", "services"]);
     const inspects = docker.calls.filter((a) => a[0] === "inspect").length;
-    await GET();
+    await GET(new Request("http://obsy.test/api/status"));
     expect(docker.calls.filter((a) => a[0] === "inspect").length).toBe(inspects);
   });
 
   it("answers 503 when nothing can be built", async () => {
     install();
     config.get = async () => { throw new Error("broken"); };
-    const response = await GET();
+    const response = await GET(new Request("http://obsy.test/api/status"));
     expect(response.status).toBe(503);
     expect(await response.json()).toEqual({ error: "Status is temporarily unavailable" });
   });
