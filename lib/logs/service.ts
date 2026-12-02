@@ -23,7 +23,7 @@ import {
   type MetricsResponse,
   type MetricsSnapshot,
 } from "./metrics";
-import { readConfiguredApps } from "../metrics";
+import { listApps } from "../collector/apps";
 import { logSources, parseReadQuery, parseTailQuery, toRfc3339, type ConfiguredApp, type LogSource } from "./params";
 
 export type LogsResponse = {
@@ -110,9 +110,14 @@ function readLines(child: LogsProcess, source: LogSource, nextSeq: () => number,
   attach("stderr");
 }
 
+/** The apps the logs API serves: one per monitored container in services.json, with the dashboard's ids. */
+export async function readLogApps(): Promise<(ConfiguredApp & { name: string })[]> {
+  return (await listApps()).map((app) => ({ id: app.id, name: app.name, container: app.container, role: app.role }));
+}
+
 export function createLogService(options: LogServiceOptions = {}) {
   const spawn = options.spawn ?? defaultSpawn;
-  const readApps = options.readApps ?? readConfiguredApps;
+  const readApps = options.readApps ?? readLogApps;
   const now = options.now ?? Date.now;
   const readTimeoutMs = options.readTimeoutMs ?? 10_000;
   const tailMaxMs = options.tailMaxMs ?? 15 * 60_000;
@@ -225,8 +230,37 @@ export function createLogService(options: LogServiceOptions = {}) {
     });
   }
 
-  /** A worker that was silent for the whole window leaves no `tick` line to recognise it by. */
-  const looksLikeWorker = (source: LogSource) => /worker/i.test(source.id) || /worker/i.test(source.container);
+  /**
+   * A worker that was silent for the whole window leaves no `tick` line to recognise it by: services.json
+   * says so with `role: "worker"`; without a role, a name containing "worker" still counts.
+   */
+  const looksLikeWorker = (source: LogSource) =>
+    source.role !== undefined ? source.role === "worker" : /worker/i.test(source.id) || /worker/i.test(source.container);
+
+  function metricsOf(sources: LogSource[]): Promise<AppLogMetrics[]> {
+    return Promise.all(
+      sources.map(async (source): Promise<AppLogMetrics> => {
+        try {
+          const snapshot = await metricsFor(source);
+          const silentWorker = !snapshot.worker && !snapshot.requests && looksLikeWorker(source);
+          const worker = snapshot.worker ?? (silentWorker ? { lastTickMs: null } : null);
+          return { id: source.id, ok: true, partial: snapshot.partial, requests: snapshot.requests, heartbeat: worker ? heartbeatAt(worker.lastTickMs, now()) : null };
+        } catch (error) {
+          return { id: source.id, ok: false, error: error instanceof MetricsReadError ? error.message : "Metrics are unavailable" };
+        }
+      }),
+    );
+  }
+
+  /**
+   * Log metrics of the configured apps (all, or those in `ids`), through the same cache and read limits as
+   * the API. The background collector calls this every minute.
+   */
+  async function collectMetrics(ids?: readonly string[]): Promise<AppLogMetrics[]> {
+    let sources = logSources(await readApps());
+    if (ids) sources = sources.filter((source) => ids.includes(source.id));
+    return metricsOf(sources);
+  }
 
   /** `GET /api/logs/metrics`: every configured app, or one with `container`. */
   async function handleMetrics(request: Request): Promise<Response> {
@@ -239,18 +273,7 @@ export function createLogService(options: LogServiceOptions = {}) {
       if (!sources.length) return jsonError(400, "container must be the id of a configured app");
     }
 
-    const apps = await Promise.all(
-      sources.map(async (source): Promise<AppLogMetrics> => {
-        try {
-          const snapshot = await metricsFor(source);
-          const silentWorker = !snapshot.worker && !snapshot.requests && looksLikeWorker(source);
-          const worker = snapshot.worker ?? (silentWorker ? { lastTickMs: null } : null);
-          return { id: source.id, ok: true, partial: snapshot.partial, requests: snapshot.requests, heartbeat: worker ? heartbeatAt(worker.lastTickMs, now()) : null };
-        } catch (error) {
-          return { id: source.id, ok: false, error: error instanceof MetricsReadError ? error.message : "Metrics are unavailable" };
-        }
-      }),
-    );
+    const apps = await metricsOf(sources);
     const body: MetricsResponse = { generatedAt: toRfc3339(now()), windowMinutes: METRICS_WINDOW_MINUTES, tickIntervalMs: TICK_INTERVAL_MS, apps };
     return Response.json(body, { headers: jsonHeaders });
   }
@@ -424,6 +447,7 @@ export function createLogService(options: LogServiceOptions = {}) {
     handleRead,
     handleStream,
     handleMetrics,
+    collectMetrics,
     /** For tests and diagnostics. */
     stats: () => ({ reads: reads.active, queuedReads: reads.waiting, tails: tails.active }),
   };

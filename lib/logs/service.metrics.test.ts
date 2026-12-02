@@ -156,6 +156,36 @@ describe("GET /api/logs/metrics", () => {
     expect(body.apps.find((app) => app.id === "db")).toMatchObject({ ok: true, requests: null, heartbeat: null });
   });
 
+  it("uses the services.json role to recognise a silent worker, whatever its name", async () => {
+    const { logs } = service(
+      (child) => {
+        void child.close(0);
+      },
+      {
+        readApps: async () => [
+          { id: "jobs", container: "jobs-1", role: "worker" },
+          // A role other than worker wins over a name that contains "worker".
+          { id: "worker-site", container: "worker-site-web", role: "web" },
+        ],
+      },
+    );
+    const body = await metrics(await logs.handleMetrics(get()));
+    expect(body.apps.find((app) => app.id === "jobs")).toMatchObject({ ok: true, heartbeat: { lastTickAt: null, stale: true } });
+    expect(body.apps.find((app) => app.id === "worker-site")).toMatchObject({ ok: true, heartbeat: null });
+  });
+
+  it("collectMetrics returns the same per-app metrics for the chosen ids, through the shared cache", async () => {
+    const { logs, calls } = service(fakeApps);
+    const all = await logs.collectMetrics(["expense-tracker", "expense-tracker-worker"]);
+    expect(all.map((app) => app.id)).toEqual(["expense-tracker", "expense-tracker-worker"]);
+    expect(all[0]).toMatchObject({ ok: true, requests: { requests: 10 } });
+    expect(all[1]).toMatchObject({ ok: true, heartbeat: { stale: false } });
+    const reads = calls.length;
+    // The API call within the cache window reuses the reads.
+    await logs.handleMetrics(get("/api/logs/metrics?container=expense-tracker"));
+    expect(calls).toHaveLength(reads);
+  });
+
   it("keeps showing zeros for an app that has written request lines, when it is quiet", async () => {
     let quiet = false;
     const { logs } = service((child) => {

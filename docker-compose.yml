@@ -2,18 +2,33 @@ services:
   obsy:
     build: .
     restart: unless-stopped
+    # Run as the host owner of the config directory so the bind-mounted /config stays writable.
+    # Override OBSY_UID / OBSY_GID when the host user is not 1000.
+    user: "${OBSY_UID:-1000}:${OBSY_GID:-1000}"
     ports:
-      - "3001:3000"
+      # Bound to localhost only. Expose it over Tailscale with: sudo tailscale serve --bg 3001
+      - "127.0.0.1:3001:3000"
     # Match the host Docker socket's group so the non-root runtime user can query it.
     # Override with DOCKER_GID when the host uses a different Docker group ID.
     group_add:
       - "${DOCKER_GID:-990}"
+    mem_limit: 192m
+    # Secrets (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, ...) live in the config directory, chmod 600.
+    # Optional: the container starts without the file.
+    env_file:
+      - path: ${OBSY_CONFIG_DIR_HOST:-${HOME}/.config/obsy}/secrets.env
+        required: false
     environment:
-      # Set OBSY_APPS_CONFIG instead when you prefer a single environment variable.
+      # Host-side config directory (services.json, alerts.json, secrets.env, obsy.db, backups/).
+      # Mounted read-write at /config inside the container.
+      OBSY_CONFIG_DIR: /config
+      # Legacy: /etc/obsy/apps.json is read once for automatic migration into /config, then can be removed.
       OBSY_APPS_CONFIG_PATH: /etc/obsy/apps.json
       OBSY_PROC_PATH: /host/proc
       OBSY_DISK_PATH: /hostfs
       OBSY_HOSTNAME: production-vps
+      # node:sqlite prints an experimental warning on every start; silence only that one.
+      NODE_OPTIONS: --disable-warning=ExperimentalWarning
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -23,5 +38,8 @@ services:
       # These two mounts let host-level metrics remain host-level in the collector container.
       - /proc:/host/proc:ro
       - /:/hostfs:ro
-      # The source file is resolved on the host and is not copied into the image.
+      # Writable config directory. Obsy owns this data; back it up like any other state.
+      - ${OBSY_CONFIG_DIR_HOST:-${HOME}/.config/obsy}:/config
+      # Legacy (migration only): the old apps.json, mounted read-only. Remove this mount and
+      # OBSY_APPS_CONFIG_PATH after the migration release has run once.
       - ${OBSY_APPS_CONFIG_FILE:-./config/apps.json}:/etc/obsy/apps.json:ro

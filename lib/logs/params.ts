@@ -1,9 +1,12 @@
 import { LOG_LEVELS, type LogFilter, type LogLevel } from "./lines";
 
-/** A container Obsy may read logs from: an app id from the apps config and its container name. */
-export type LogSource = { id: string; container: string };
+/**
+ * A container Obsy may read logs from: an app id (see `lib/collector/apps.ts`), its container name and, from
+ * services.json, its role (`worker` turns on heartbeat tracking).
+ */
+export type LogSource = { id: string; container: string; role?: string };
 
-export type ConfiguredApp = { id: string; container: string };
+export type ConfiguredApp = { id: string; container: string; role?: string };
 
 export type ReadQuery = {
   /** One source, or every configured one for a request-id search without `container`. */
@@ -52,7 +55,7 @@ export function logSources(apps: ConfiguredApp[]): LogSource[] {
     if (seenIds.has(app.id) || seenContainers.has(app.container)) continue;
     seenIds.add(app.id);
     seenContainers.add(app.container);
-    sources.push({ id: app.id, container: app.container });
+    sources.push({ id: app.id, container: app.container, ...(typeof app.role === "string" ? { role: app.role } : {}) });
   }
   return sources;
 }
