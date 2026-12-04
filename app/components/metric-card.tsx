@@ -1,7 +1,7 @@
 import { Icon, type IconName } from "./icons";
 import { Progress, Sparkline } from "./sparkline";
 
-const COLORS: Record<string, string> = { blue: "#6c63e9", green: "#1c9a72", orange: "#df8a42", slate: "#708093" };
+const COLORS: Record<string, string> = { blue: "#2f5bd3", green: "#1c8a66", orange: "#c97a32", slate: "#6b7a8c" };
 
 export function MetricCard({ icon, label, value, detail, series, tone, progress }: { icon: IconName; label: string; value: string; detail: string; series: number[]; tone: string; progress?: number }) {
   return <article className="metric-card">

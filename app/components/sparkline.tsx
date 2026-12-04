@@ -1,4 +1,4 @@
-export function Sparkline({ data, color = "#7067f0" }: { data: number[]; color?: string }) {
+export function Sparkline({ data, color = "#2f5bd3" }: { data: number[]; color?: string }) {
   const safeData = data.length > 1 ? data : [data[0] ?? 0, data[0] ?? 0];
   const min = Math.min(...safeData);
   const max = Math.max(...safeData);

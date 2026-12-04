@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 112 32" width="112" height="32" fill="none">
+  <circle cx="16" cy="16" r="10" stroke="#16191f" stroke-width="3.2"/>
+  <circle cx="19.5" cy="12.5" r="3.4" fill="#16191f"/>
+  <text x="34" y="23" fill="#16191f" font-family="ui-sans-serif, -apple-system, 'Segoe UI', sans-serif" font-size="22" font-weight="700" letter-spacing="-1">obsy</text>
+</svg>
