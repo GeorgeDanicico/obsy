@@ -22,7 +22,7 @@ export type TimeSeriesChartProps = {
   ariaLabel?: string;
 };
 
-export const SERIES_COLORS = ["var(--purple)", "var(--green)", "var(--orange)", "var(--slate)", "#d9534f"];
+export const SERIES_COLORS = ["var(--accent)", "var(--green)", "var(--orange)", "var(--slate)", "#d9534f"];
 const M = { top: 8, bottom: 22, right: 12 };
 const defaultFormat = (v: number) => String(Math.round(v * 100) / 100);
 
