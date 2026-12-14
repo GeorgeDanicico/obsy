@@ -95,7 +95,7 @@ Service edits also send `If-Match: <version>`. On `409`, the editor offers to lo
 | Edit service | `services/[id]/edit/service-editor.tsx` | Same form; version conflict handling; delete. |
 | Host | `host/host-view.tsx`, `host/processes.tsx` | Five charts (CPU and Load average with min–max bands); top processes table. |
 | Logs | `logs/logs-view.tsx`, `logs/log-row.tsx`, `logs/use-logs-result.ts`, `logs/use-live-tail.ts` | Filters in the URL; row details with spans; live tail read with `fetch` and a stream reader (not `EventSource`, so that 429, 400 and 404 answers keep their status). |
-| Alerts | `components/alerts/alerts-view.tsx`, `active-alerts.tsx`, `rules-table.tsx`, `add-rule-form.tsx`, `history.tsx`, `test-button.tsx`, `chips.tsx` | All alert controls. |
+| Alerts | `components/alerts/alerts-view.tsx`, `active-alerts.tsx`, `rules-table.tsx`, `add-rule-form.tsx`, `history.tsx`, `test-button.tsx`, `chips.tsx` | All alert controls. `test-button.tsx` is the test-alert picker (generic, rule-based, AI-style, with optional severity). `chips.tsx` has `AckButton` (Acknowledge, which calls `POST /api/alerts/events/:id/ack` with `x-obsy-action: alerts-ack`), `AckChip` (who acked, and how) and `TestBadge`. `history.tsx` has the **Show tests** toggle (`test=exclude` when off) and shows an ack chip or button per event. `active-alerts.tsx` shows an Acknowledge button on firing alerts that are not acked. |
 | Settings | `components/alerts/settings-view.tsx` | Telegram, AI & integrations, access, config files, storage, collector, process. |
 
 ## 5. Charts (`app/components/charts/*` and two files in `app/components/`)

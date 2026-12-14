@@ -133,3 +133,91 @@ export function formatQuietSummary(held: readonly AlertNotification[], resolvedO
   const base = options.publicUrl?.trim().replace(/\/+$/, "");
   return fit(header, lines, base && held.length ? `Open: ${escapeHtml(`${base}/alerts`)}` : null);
 }
+
+// ---- acknowledge buttons ----
+
+export type InlineButton = { text: string; callback_data: string };
+export type InlineKeyboard = InlineButton[][];
+
+/** Telegram's limit on `callback_data` (bytes). */
+export const CALLBACK_DATA_MAX_BYTES = 64;
+export const ACK_CALLBACK_PREFIX = "ack:";
+export const ACK_ALL_CALLBACK = "ackall";
+/** Characters of the alert title shown on an ack button (Telegram cuts long buttons on phones). */
+export const ACK_LABEL_MAX = 32;
+/**
+ * Per-alert ack buttons on one message (Telegram caps inline keyboards at about 100 buttons and limits the markup size;
+ * a refused keyboard would lose the whole message). The rest are covered by "Ack all", which acks every linked event.
+ */
+export const MAX_ACK_BUTTONS = 20;
+
+/** `ack:<eventId>`, or null when it would not fit Telegram's 64-byte limit (no button then). */
+export function ackCallbackData(eventId: string): string | null {
+  const data = `${ACK_CALLBACK_PREFIX}${eventId}`;
+  return eventId && new TextEncoder().encode(data).length <= CALLBACK_DATA_MAX_BYTES ? data : null;
+}
+
+/** Parses a button's `callback_data`: one event, all events of the message, or not ours. */
+export function parseAckCallback(data: string | undefined | null): { kind: "one"; eventId: string } | { kind: "all" } | null {
+  if (data === ACK_ALL_CALLBACK) return { kind: "all" };
+  if (data && data.startsWith(ACK_CALLBACK_PREFIX) && data.length > ACK_CALLBACK_PREFIX.length) return { kind: "one", eventId: data.slice(ACK_CALLBACK_PREFIX.length) };
+  return null;
+}
+
+/** Button text (plain text, not HTML): "✅ Ack Host (vps): Host CPU", the title cut to stay readable. */
+export function ackButtonText(n: AlertNotification): string {
+  return `✅ Ack ${clip(title(n), ACK_LABEL_MAX)}`;
+}
+
+/**
+ * One "Ack" row per firing/reminder alert of the batch (deduplicated by event id, at most MAX_ACK_BUTTONS rows), plus
+ * "Ack all" when there are 2+. `eventIds` lists every acknowledgeable event, also those beyond the button cap.
+ * Null when the batch has nothing to acknowledge (e.g. resolved only).
+ */
+export function ackKeyboard(batch: readonly AlertNotification[]): { keyboard: InlineKeyboard; eventIds: string[] } | null {
+  const rows: InlineKeyboard = [];
+  const eventIds: string[] = [];
+  for (const n of batch) {
+    if (n.kind === "resolved" || eventIds.includes(n.eventId)) continue;
+    const data = ackCallbackData(n.eventId);
+    if (!data) continue;
+    eventIds.push(n.eventId);
+    if (rows.length < MAX_ACK_BUTTONS) rows.push([{ text: ackButtonText(n), callback_data: data }]);
+  }
+  if (!rows.length) return null;
+  if (eventIds.length >= 2) rows.push([{ text: "✅ Ack all", callback_data: ACK_ALL_CALLBACK }]);
+  return { keyboard: rows, eventIds };
+}
+
+/** Keeps only the ack buttons of `remainingEventIds`; "Ack all" while 2+ events remain (also ones without a button). Empty when none remain. */
+export function remainingAckKeyboard(keyboard: InlineKeyboard, remainingEventIds: readonly string[]): InlineKeyboard {
+  const remaining = new Set(remainingEventIds);
+  const rows = keyboard
+    .map((row) => row.filter((b) => { const parsed = parseAckCallback(b.callback_data); return parsed?.kind === "one" && remaining.has(parsed.eventId); }))
+    .filter((row) => row.length > 0);
+  if (remaining.size >= 2) rows.push([{ text: "✅ Ack all", callback_data: ACK_ALL_CALLBACK }]);
+  return rows;
+}
+
+/** "✅ Acknowledged by @george at 14:02" (HTML; `by` and `what` are escaped). `what` names the alert when the message has several. */
+export function formatAckLine(by: string, at: number, timezone?: string, what?: string): string {
+  const subject = what ? `${escapeHtml(clip(what, ACK_LABEL_MAX * 2))} acknowledged` : "Acknowledged";
+  return `✅ ${subject} by ${escapeHtml(clip(by.trim() || "someone", 64))} at ${formatClock(at, timezone)}`;
+}
+
+/**
+ * Appends lines to a sent message's HTML within the Telegram limit. When it does not fit, whole lines of the original
+ * are dropped from the end (each line is balanced HTML, so no tag or entity is split) and replaced by "…".
+ */
+export function appendLines(html: string, lines: readonly string[]): string {
+  if (!lines.length) return html;
+  const tail = lines.join("\n");
+  const full = `${html}\n${tail}`;
+  if (full.length <= TELEGRAM_LIMIT) return full;
+  const original = html.split("\n");
+  for (let keep = original.length - 1; keep > 0; keep -= 1) {
+    const text = `${original.slice(0, keep).join("\n")}\n…\n${tail}`;
+    if (text.length <= TELEGRAM_LIMIT) return text;
+  }
+  return cutHtml(tail, TELEGRAM_LIMIT);
+}

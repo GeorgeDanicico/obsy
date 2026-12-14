@@ -9,6 +9,7 @@ import { getAlertsConfig, getAlertsConfigStatus, type AlertsConfig } from "./con
 import { createAlertEngine, type AlertEngine, type EngineStatus } from "./engine";
 import { LogNotifier } from "./notify/log";
 import { TelegramNotifier } from "./notify/telegram";
+import { TelegramUpdatePoller } from "./notify/telegram-updates";
 import { WebhookNotifier } from "./notify/webhook";
 import { createNotificationQueue } from "./queue";
 import type { Notifier } from "./types";
@@ -23,26 +24,42 @@ export type AlertRuntime = Omit<AlertEngine, "status"> & {
   telegram: TelegramNotifier;
   /** The webhook notifier, for the Settings page. */
   webhook: WebhookNotifier;
+  /** Receives Telegram ack button taps (getUpdates long polling); runs only between start() and stop(). */
+  poller: TelegramUpdatePoller;
   status(): EngineStatus & { started: boolean; config: ReturnType<typeof getAlertsConfigStatus> };
 };
 
 const globalForAlerts = globalThis as typeof globalThis & { __obsyAlertEngine?: AlertRuntime };
 
 function createRuntime(): AlertRuntime {
-  const telegram = new TelegramNotifier();
+  // Resolved per call: the notifier exists before obsy.db may open (or while it can't). Errors are logged by the notifier.
+  const openDb = () => getStore(path.join(configDir(), "obsy.db"));
+  const telegram = new TelegramNotifier({
+    messages: {
+      link: (chatId, messageId, eventIds, sentAt) => openDb().linkTelegramMessage({ chatId, messageId, eventIds, sentAt }),
+      forEvent: (eventId) => openDb().telegramMessagesForEvent(eventId),
+    },
+  });
   const webhook = new WebhookNotifier();
   const queue = createNotificationQueue({ notifiers: [new LogNotifier(), telegram, webhook] });
-  const engine = createAlertEngine({ queue, openStore: () => getStore(path.join(configDir(), "obsy.db")) });
+  const engine = createAlertEngine({ queue, openStore: openDb });
+  const poller = new TelegramUpdatePoller({ telegram, ack: (eventId, ack) => engine.ack(eventId, ack), store: openDb });
+  telegram.setUpdatesStatus(() => poller.status());
   let unsubscribe: (() => void) | null = null;
+  let unsubscribeAck: (() => void) | null = null;
   let lastConfig: AlertsConfig | null = null;
 
   return {
     ...engine,
     telegram,
     webhook,
+    poller,
     start(collector = getCollector()) {
       if (unsubscribe) return;
       engine.load();
+      // A web ack edits the Telegram messages of that alert too (the poller already edited Telegram acks).
+      unsubscribeAck = engine.onAck((event) => void poller.syncAck(event));
+      poller.start();
       unsubscribe = collector.onCycle(async (event) => {
         // A cached read: one stat() of alerts.json; the last valid config while the file is invalid.
         try {
@@ -56,6 +73,9 @@ function createRuntime(): AlertRuntime {
     stop() {
       unsubscribe?.();
       unsubscribe = null;
+      unsubscribeAck?.();
+      unsubscribeAck = null;
+      void poller.stop();
     },
     setNotifiers(notifiers) {
       queue.setNotifiers(notifiers);

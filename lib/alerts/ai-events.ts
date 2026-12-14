@@ -44,7 +44,7 @@ export type AiEventDeps = {
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) => NextResponse.json(body, { status, headers: { ...NO_STORE, ...headers } });
 
 /** The body as text, or null when it is longer than `max` bytes (stops reading there). */
-async function readCapped(request: Request, max: number): Promise<string | null> {
+export async function readCapped(request: Request, max: number): Promise<string | null> {
   const declared = Number(request.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > max) return null;
   if (!request.body) return "";
@@ -124,7 +124,7 @@ export async function handleAiEventPost(request: Request, deps: AiEventDeps): Pr
 
   const target = (serviceId ?? HOST_TARGET) + (dedupeKey ? `:ai:${dedupeKey}` : "");
   const store = deps.store();
-  const open = store.listAlertEvents({ source: AI_SOURCE, state: "firing", limit: 1000 });
+  const open = store.listAlertEvents({ source: AI_SOURCE, state: "firing", test: false, limit: 1000 });
 
   if (resolveRequested) {
     const suffix = `:ai:${dedupeKey}`;
@@ -150,7 +150,7 @@ export async function handleAiEventPost(request: Request, deps: AiEventDeps): Pr
     if (existing) return json({ id: existing.id, state: "firing", target, deduplicated: true });
   }
 
-  const recent = store.listAlertEvents({ source: AI_SOURCE, limit: 1000 }).filter((e) => e.startedAt > now - AI_RATE_WINDOW_MS);
+  const recent = store.listAlertEvents({ source: AI_SOURCE, test: false, limit: 1000 }).filter((e) => e.startedAt > now - AI_RATE_WINDOW_MS);
   if (recent.length >= AI_RATE_LIMIT) {
     const oldest = Math.min(...recent.map((e) => e.startedAt));
     const retryAfter = Math.max(1, Math.ceil((oldest + AI_RATE_WINDOW_MS - now) / 1000));
@@ -219,9 +219,11 @@ export function handleAlertEventsGet(request: Request, deps: Pick<AiEventDeps, "
   if (service !== null && !/^[a-z0-9][a-z0-9-]{0,62}$/.test(service)) return json({ error: "service is not a valid id" }, 400);
   const source = params.get("source");
   if (source !== null && !/^[a-z0-9_-]{1,32}$/.test(source)) return json({ error: "source is not valid" }, 400);
+  const testParam = params.get("test") ?? "include";
+  if (testParam !== "include" && testParam !== "exclude" && testParam !== "only") return json({ error: 'test must be "include", "exclude" or "only"' }, 400);
 
   try {
-    const events = deps.store().listAlertEvents({ limit, ...(state ? { state } : {}), ...(service ? { serviceId: service } : {}), ...(source ? { source } : {}) });
+    const events = deps.store().listAlertEvents({ limit, ...(state ? { state } : {}), ...(service ? { serviceId: service } : {}), ...(source ? { source } : {}), ...(testParam === "exclude" ? { test: false } : testParam === "only" ? { test: true } : {}) });
     return json({ events });
   } catch {
     return json({ error: "Alert events are temporarily unavailable" }, 503);
