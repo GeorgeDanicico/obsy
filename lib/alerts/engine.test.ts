@@ -27,7 +27,7 @@ describe("lifecycle", () => {
     const h = setup();
     h.run(0, hot);
     expect(h.state("host-memory", "host")).toMatchObject({ state: "pending", since: T0, value: 95 });
-    expect(h.store.getAlertStates()).toEqual([{ ruleId: "host-memory", target: "host", state: "pending", since: T0, value: 95, lastNotifiedAt: null }]);
+    expect(h.store.getAlertStates()).toEqual([{ ruleId: "host-memory", target: "host", state: "pending", since: T0, value: 95, lastNotifiedAt: null, ackedAt: null }]);
     h.runFor(19, hot); // 4m45s
     expect(h.state("host-memory", "host")!.state).toBe("pending");
     h.runFor(1, hot); // 5m
@@ -475,13 +475,281 @@ describe("performance", () => {
   });
 });
 
-describe("test notifications", () => {
-  it("are delivered straight away and report per-notifier results", async () => {
+describe("acknowledgement", () => {
+  const critical = defaults({ overrides: [{ rule: "host-memory", for: null }], channels: { telegram: { enabled: true, repeat: "1h", notifyResolved: true } } });
+
+  it("an acked critical alert gets no reminder while an unacked one does", async () => {
+    const acked = setup({ config: critical });
+    acked.run(0, hot);
+    const eventId = acked.engine.activeAlerts()[0].eventId!;
+    acked.run(60_000, hot);
+    const result = acked.engine.ack(eventId, { by: "@george", source: "telegram" });
+    expect(result).toMatchObject({ ok: true, changed: true, event: { id: eventId, ackedBy: "@george", ackSource: "telegram", ackedAt: acked.now } });
+    expect(acked.engine.activeAlerts()[0]).toMatchObject({ ackedAt: acked.now, ackedBy: "@george" });
+    expect(acked.store.getAlertStates()[0].ackedAt).toBe(acked.now);
+    acked.run(3_600_000, hot);
+    acked.run(3_600_000, hot);
+    expect(await acked.flush()).toEqual(["firing:host-memory@host"]);
+
+    const unacked = setup({ config: critical });
+    unacked.run(0, hot);
+    unacked.run(3_600_000, hot);
+    expect(await unacked.flush()).toEqual(["firing:host-memory@host", "reminder:host-memory@host"]);
+    expect(unacked.engine.activeAlerts()[0]).toMatchObject({ ackedAt: null, ackedBy: null });
+  });
+
+  it("an acked alert still resolves and sends its resolved message; the next firing is a new, unacked event", async () => {
+    const h = setup({ config: critical });
+    h.run(0, hot);
+    const eventId = h.engine.activeAlerts()[0].eventId!;
+    h.engine.ack(eventId, { by: "web", source: "web" });
+    h.runFor(2, cool);
+    expect(await h.flush()).toEqual(["firing:host-memory@host", "resolved:host-memory@host"]);
+    expect(h.store.getAlertEvent(eventId)).toMatchObject({ state: "resolved", ackedBy: "web", ackSource: "web" });
+    expect(h.engine.activeAlerts()).toEqual([]);
+
+    h.run(15_000, hot);
+    const [next] = h.engine.activeAlerts();
+    expect(next.eventId).not.toBe(eventId);
+    expect(next).toMatchObject({ state: "firing", ackedAt: null });
+    expect(h.store.getAlertStates()[0].ackedAt).toBeNull();
+    h.run(3_600_000, hot);
+    expect(await h.flush()).toEqual(["firing:host-memory@host", "resolved:host-memory@host", "firing:host-memory@host", "reminder:host-memory@host"]);
+  });
+
+  it("the ack survives an engine reload from the store", async () => {
+    const store = memoryStore();
+    const first = harness({ store, config: critical });
+    first.run(0, hot);
+    const eventId = first.engine.activeAlerts()[0].eventId!;
+    first.engine.ack(eventId, { by: "@george", source: "telegram" });
+    const ackedAt = first.now;
+
+    const second = harness({ store, config: critical });
+    second.engine.load();
+    expect(second.engine.activeAlerts()[0]).toMatchObject({ eventId, ackedAt, ackedBy: "@george" });
+    second.run(2 * 3_600_000, hot);
+    expect(await second.flush()).toEqual([]);
+    // Later state writes keep the ack.
+    expect(store.getAlertStates()[0].ackedAt).toBe(ackedAt);
+  });
+
+  it("is idempotent: the first ack wins and onAck fires once", () => {
+    const h = setup({ config: critical });
+    h.run(0, hot);
+    const eventId = h.engine.activeAlerts()[0].eventId!;
+    const seen: string[] = [];
+    const off = h.engine.onAck((event) => seen.push(`${event.id}:${event.ackedBy}:${event.ackSource}`));
+    const first = h.engine.ack(eventId, { by: "@george", source: "telegram" });
+    h.run(15_000, hot);
+    const second = h.engine.ack(eventId, { by: "admin", source: "web" });
+    expect(first).toMatchObject({ ok: true, changed: true });
+    expect(second).toMatchObject({ ok: true, changed: false, event: { ackedBy: "@george", ackSource: "telegram", ackedAt: T0 } });
+    expect(seen).toEqual([`${eventId}:@george:telegram`]);
+    expect(h.engine.activeAlerts()[0]).toMatchObject({ ackedAt: T0, ackedBy: "@george" });
+    off();
+  });
+
+  it("a throwing listener does not break the ack; unsubscribed listeners are not called", () => {
+    const h = setup({ config: critical });
+    h.run(0, hot);
+    const eventId = h.engine.activeAlerts()[0].eventId!;
+    const calls: string[] = [];
+    h.engine.onAck(() => {
+      throw new Error("boom");
+    });
+    const off = h.engine.onAck(() => calls.push("off"));
+    off();
+    h.engine.onAck(() => calls.push("on"));
+    expect(h.engine.ack(eventId, { by: "web", source: "web" })).toMatchObject({ ok: true, changed: true });
+    expect(calls).toEqual(["on"]);
+    expect(h.logs.some((l) => l.includes("boom"))).toBe(true);
+  });
+
+  it("acking a resolved event is allowed (for the record); unknown ids and a missing store are errors", async () => {
+    const h = setup({ config: critical });
+    h.run(0, hot);
+    const eventId = h.engine.activeAlerts()[0].eventId!;
+    h.runFor(2, cool);
+    expect(h.engine.ack(eventId, { by: "web", source: "web" })).toMatchObject({ ok: true, changed: true, event: { state: "resolved", ackedBy: "web" } });
+    expect(h.engine.ack("nope", { by: "web", source: "web" })).toEqual({ ok: false, error: "not-found" });
+
+    const closed = harness({
+      openStore: () => {
+        throw new Error("disk full");
+      },
+    });
+    expect(closed.engine.ack(eventId, { by: "web", source: "web" })).toEqual({ ok: false, error: "store-unavailable" });
+  });
+
+  it("an alert acked while muted is not announced when the mute ends", async () => {
+    const until = new Date(T0 + 3_600_000).toISOString();
+    const h = setup({ config: defaults({ overrides: [{ rule: "host-cpu", for: null }], mutes: [{ rule: "host-cpu", until }] }) });
+    const cpu = { system: { cpuPercent: 99 } };
+    h.run(0, cpu);
+    h.engine.ack(h.engine.activeAlerts()[0].eventId!, { by: "web", source: "web" });
+    h.run(3_600_000, cpu);
+    h.runFor(2, { system: { cpuPercent: 10 } });
+    expect(await h.flush()).toEqual([]);
+  });
+
+  it("acking a test event does not touch a real alert, in memory or in alert_state (same rule, target and start time)", async () => {
+    const store = memoryStore();
+    const h = harness({ store, config: critical });
+    h.run(0, hot);
+    const test = await h.engine.test({ ruleId: "host-memory" });
+    expect(test.ok).toBe(true);
+    if (!test.ok) return;
+    // Same clock: the test event starts in the same millisecond as the real incident.
+    expect(store.getAlertEvent(test.eventId)!.startedAt).toBe(h.engine.activeAlerts()[0].startedAt);
+    expect(h.engine.ack(test.eventId, { by: "web", source: "web" })).toMatchObject({ ok: true, changed: true });
+    expect(h.engine.activeAlerts()[0].ackedAt).toBeNull();
+    expect(store.getAlertStates()[0].ackedAt).toBeNull();
+
+    const reloaded = harness({ store, config: critical });
+    reloaded.engine.load();
+    expect(reloaded.engine.activeAlerts()[0]).toMatchObject({ state: "firing", ackedAt: null, ackedBy: null });
+
+    h.run(3_600_000, hot);
+    expect((await h.flush()).filter((k) => k.startsWith("reminder"))).toEqual(["reminder:host-memory@host"]);
+  });
+});
+
+describe("test alerts", () => {
+  it("the synthetic test is delivered straight away, stored as a test event, and reports per-notifier results", async () => {
     const h = setup();
-    const results = await h.engine.test("firing");
-    expect(results).toEqual([{ notifier: "recording", ok: true }]);
-    expect(h.notifier.all[0]).toMatchObject({ test: true, kind: "firing", ruleId: "test" });
+    const result = await h.engine.test();
+    expect(result).toMatchObject({ ok: true, kind: "firing", stored: true, results: [{ notifier: "recording", ok: true }] });
+    if (!result.ok) throw new Error("expected ok");
+    expect(result.eventId).toMatch(/^test-[0-9a-f]{12}$/);
+    expect(h.notifier.all[0]).toMatchObject({ test: true, kind: "firing", ruleId: "test", severity: "critical", eventId: result.eventId, unit: "%" });
+    expect(h.store.getAlertEvent(result.eventId)).toMatchObject({ test: true, source: "test", state: "firing", ruleId: "test", target: "host" });
+    // Not in the real history filter.
+    expect(h.store.listAlertEvents({ test: false })).toEqual([]);
     h.notifier.failuresLeft = 1;
-    expect(await h.engine.test("resolved")).toEqual([{ notifier: "recording", ok: false, error: "send failed" }]);
+    expect(await h.engine.test({ kind: "firing" })).toMatchObject({ ok: true, results: [{ notifier: "recording", ok: false, error: "send failed" }] });
+  });
+
+  it("a rule-based test uses the rule's name, target label, metric, unit and threshold, with a value past the threshold", async () => {
+    const h = setup();
+    h.run(0, cool);
+    const result = await h.engine.test({ ruleId: "host-memory" });
+    expect(result.ok).toBe(true);
+    const [n] = h.notifier.all;
+    expect(n).toMatchObject({ test: true, kind: "firing", ruleId: "host-memory", ruleName: "Host RAM", target: "host", targetLabel: "Host (vps)", metric: "host.memory.percent", unit: "%", threshold: 90, comparison: "above", severity: "critical", link: "/host" });
+    expect(n.value).toBeGreaterThan(90);
+    expect(n.message).toMatch(/^Host RAM is .* % used \(above 90 %\)$/);
+
+    // A non-host target: label and link come from the instance.
+    const slow = await h.engine.test({ ruleId: "slow-response" });
+    expect(slow.ok).toBe(true);
+    const slowN = h.notifier.all[1];
+    const instance = h.engine.ruleInstances().find((r) => r.id === "slow-response")!.instances[0];
+    expect(slowN).toMatchObject({ ruleId: "slow-response", ruleName: "Slow responses", target: instance.target, targetLabel: instance.targetLabel, serviceId: "expense-tracker", unit: "ms", threshold: 2000, link: "/services/expense-tracker" });
+    expect(slowN.value).toBe(2100);
+
+    // A 0/1 rule: the failing value; an explicit target.
+    const down = h.engine.ruleInstances().find((r) => r.id === "service-down")!.instances.find((i) => i.metric === "container.up")!;
+    const svc = await h.engine.test({ ruleId: "service-down", target: down.target });
+    expect(svc.ok).toBe(true);
+    expect(h.notifier.all[2]).toMatchObject({ target: down.target, value: 0, threshold: 1, comparison: "below" });
+    // Test events never become tracked alerts.
+    expect(h.engine.activeAlerts()).toEqual([]);
+    expect(h.store.getAlertStates()).toEqual([]);
+
+    // A custom "below" rule: a value under the threshold.
+    h.setConfig(defaults({ rules: [{ id: "low-load", name: "Low load", metric: "host.load1", below: 3, severity: "info" }] }));
+    h.run(15_000, cool);
+    expect(await h.engine.test({ ruleId: "low-load" })).toMatchObject({ ok: true });
+    expect(h.notifier.all[3]).toMatchObject({ ruleName: "Low load", comparison: "below", threshold: 3, value: 2, severity: "info" });
+    // A rule without targets (no https checks here).
+    expect(await h.engine.test({ ruleId: "tls-expiry" })).toMatchObject({ ok: false, error: "unknown-target", message: expect.stringContaining("no targets") });
+  });
+
+  it("severity overrides the rule's", async () => {
+    const h = setup();
+    h.run(0, cool);
+    const result = await h.engine.test({ ruleId: "host-memory", severity: "info" });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(h.notifier.all[0].severity).toBe("info");
+    expect(h.store.getAlertEvent(result.eventId)!.severity).toBe("info");
+    await h.engine.test({ severity: "warning" });
+    expect(h.notifier.all[1]).toMatchObject({ ruleId: "test", severity: "warning" });
+  });
+
+  it("an AI test looks like an AI event", async () => {
+    const h = setup();
+    h.run(0, cool);
+    const result = await h.engine.test({ source: "ai", severity: "critical" });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(h.notifier.all[0]).toMatchObject({ test: true, kind: "firing", source: "ai", ruleId: "ai", metric: "ai", severity: "critical", target: "host", targetLabel: "Host", eventId: result.eventId });
+    expect(h.store.getAlertEvent(result.eventId)).toMatchObject({ test: true, source: "ai", ruleId: "ai", threshold: null, message: "Test AI event\nThis is a test AI event from Obsy" });
+
+    const onService = await h.engine.test({ source: "ai", target: "obsy" });
+    expect(onService.ok).toBe(true);
+    expect(h.notifier.all[1]).toMatchObject({ target: "obsy", serviceId: "obsy", link: "/services/obsy", severity: "warning" });
+
+    const resolved = await h.engine.test({ kind: "resolved", eventId: result.eventId });
+    expect(resolved).toMatchObject({ ok: true, kind: "resolved" });
+    expect(h.notifier.all[2]).toMatchObject({ kind: "resolved", test: true, source: "ai", ruleName: "Test AI event", message: "Resolved: Test AI event" });
+  });
+
+  it("resolves a test event, and rejects real, unknown, already resolved or missing ids", async () => {
+    const h = setup({ config: defaults({ overrides: [{ rule: "host-memory", for: null }] }) });
+    h.run(0, cool);
+    const fired = await h.engine.test({ ruleId: "host-memory" });
+    if (!fired.ok) throw new Error("expected ok");
+    h.run(60_000, cool);
+    const resolved = await h.engine.test({ kind: "resolved", eventId: fired.eventId });
+    expect(resolved).toMatchObject({ ok: true, kind: "resolved", eventId: fired.eventId, stored: true, results: [{ notifier: "recording", ok: true }] });
+    expect(h.notifier.all[1]).toMatchObject({ kind: "resolved", test: true, ruleId: "host-memory", ruleName: "Host RAM", eventId: fired.eventId, durationMs: 60_000 });
+    expect(h.store.getAlertEvent(fired.eventId)).toMatchObject({ state: "resolved", resolvedAt: h.now });
+
+    expect(await h.engine.test({ kind: "resolved", eventId: fired.eventId })).toMatchObject({ ok: false, error: "already-resolved" });
+    expect(await h.engine.test({ kind: "resolved", eventId: "test-000000000000" })).toMatchObject({ ok: false, error: "event-not-found" });
+    expect(await h.engine.test({ kind: "resolved" })).toMatchObject({ ok: false, error: "invalid-request" });
+
+    h.run(15_000, hot);
+    const real = h.engine.activeAlerts()[0].eventId!;
+    expect(await h.engine.test({ kind: "resolved", eventId: real })).toMatchObject({ ok: false, error: "not-a-test-event" });
+    expect(h.store.getAlertEvent(real)!.state).toBe("firing");
+    expect(h.engine.activeAlerts()).toEqual([expect.objectContaining({ eventId: real, state: "firing" })]);
+  });
+
+  it("a synthetic test resolves with the synthetic resolved message", async () => {
+    const h = setup();
+    const fired = await h.engine.test();
+    if (!fired.ok) throw new Error("expected ok");
+    await h.engine.test({ kind: "resolved", eventId: fired.eventId });
+    expect(h.notifier.all[1]).toMatchObject({ kind: "resolved", ruleId: "test", message: "Resolved: test notification from Obsy" });
+  });
+
+  it("unknown rules and targets, and bad input, are error results (not throws)", async () => {
+    const h = setup();
+    expect(await h.engine.test({ ruleId: "host-memory" })).toMatchObject({ ok: false, error: "rules-not-loaded" });
+    h.run(0, cool);
+    expect(await h.engine.test({ ruleId: "nope" })).toMatchObject({ ok: false, error: "unknown-rule", message: expect.stringContaining("nope") });
+    expect(await h.engine.test({ ruleId: "host-memory", target: "obsy" })).toMatchObject({ ok: false, error: "unknown-target" });
+    expect(await h.engine.test({ source: "ai", target: "nope" })).toMatchObject({ ok: false, error: "unknown-target" });
+    expect(await h.engine.test({ source: "ai", ruleId: "host-memory" })).toMatchObject({ ok: false, error: "invalid-request" });
+    expect(await h.engine.test({ severity: "loud" as never })).toMatchObject({ ok: false, error: "invalid-request" });
+    expect(await h.engine.test({ kind: "reminder" as never })).toMatchObject({ ok: false, error: "invalid-request" });
+    expect(h.notifier.all).toEqual([]);
+    expect(h.store.listAlertEvents()).toEqual([]);
+  });
+
+  it("is still delivered when the store is unavailable (stored: false); resolving then needs the store", async () => {
+    const h = harness({
+      openStore: () => {
+        throw new Error("disk full");
+      },
+    });
+    const result = await h.engine.test();
+    expect(result).toMatchObject({ ok: true, stored: false, results: [{ notifier: "recording", ok: true }] });
+    if (!result.ok) return;
+    expect(result.eventId).toMatch(/^test-/);
+    expect(await h.engine.test({ kind: "resolved", eventId: result.eventId })).toMatchObject({ ok: false, error: "store-unavailable" });
   });
 });

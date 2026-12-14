@@ -5,7 +5,7 @@ import { useState } from "react";
 import { formatSpan } from "@/app/components/format";
 import { Icon } from "@/app/components/icons";
 import { formatValue, write, type AlertsBody } from "./api";
-import { SeverityChip, StateChip } from "./chips";
+import { AckButton, AckChip, SeverityChip, StateChip } from "./chips";
 
 const MUTES = [["1h", "Mute 1 hour"], ["8h", "Mute 8 hours"], ["24h", "Mute 24 hours"], ["resolved", "Mute until resolved"]] as const;
 
@@ -37,7 +37,7 @@ export function ActiveAlerts({ body, onChanged }: { body: AlertsBody; onChanged:
       ? <div className="al-empty"><Icon name="check" size={16} />All clear. Rules are being checked every 15 seconds.</div>
       : <div className="al-active-list">{active.map((alert) => <div className={`al-active al-active-${alert.severity}`} key={`${alert.ruleId} ${alert.target}`}>
         <div className="al-active-main">
-          <div className="al-active-title"><SeverityChip severity={alert.severity} /><strong>{alert.ruleName}</strong><StateChip muted={alert.muted} state={alert.state} /></div>
+          <div className="al-active-title"><SeverityChip severity={alert.severity} /><strong>{alert.ruleName}</strong><StateChip muted={alert.muted} state={alert.state} />{alert.ackedAt !== null ? <AckChip ackedAt={alert.ackedAt} ackedBy={alert.ackedBy} /> : null}</div>
           <div className="al-active-target"><Link href={alert.link}>{alert.targetLabel}</Link></div>
           <div className="al-active-meta">
             {alert.value !== null && alert.threshold !== null ? <span>{formatValue(alert.value, alert.unit)} <small>vs {alert.comparison} {formatValue(alert.threshold, alert.unit)}</small></span> : null}
@@ -45,6 +45,7 @@ export function ActiveAlerts({ body, onChanged }: { body: AlertsBody; onChanged:
           </div>
         </div>
         <div className="al-active-actions">
+          {alert.state === "firing" && alert.ackedAt === null && alert.eventId ? <AckButton eventId={alert.eventId} label={`Acknowledge ${alert.ruleName} on ${alert.targetLabel}`} onDone={onChanged} /> : null}
           {alert.muted
             ? <button className="outline-button" onClick={() => void unmute({ rule: alert.ruleId, service: alert.serviceId ?? "host" })} type="button">Unmute</button>
             : <select aria-label={`Mute ${alert.ruleName} on ${alert.targetLabel}`} className="al-select" onChange={(event) => { if (event.target.value) void mute(alert, event.target.value); event.target.value = ""; }} value="">

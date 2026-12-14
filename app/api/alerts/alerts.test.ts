@@ -17,6 +17,7 @@ import { POST as postTest } from "./test/route";
 import { GET as getSettings } from "../settings/route";
 import { GET as getServices } from "../services/route";
 import { GET as getEvents } from "./events/route";
+import { POST as postAck } from "./events/[id]/ack/route";
 import { PUT as putTelegram } from "../settings/telegram/route";
 
 vi.mock("@/lib/config/services", async (importOriginal) => ({
@@ -76,6 +77,7 @@ describe("write guard", () => {
       [postMute as never, "alerts-mute", { body: {} }],
       [deleteMute as never, "alerts-mute", { method: "DELETE", body: {} }],
       [postTest as never, "alerts-test", {}],
+      [postAck as never, "alerts-ack", { params: { id: "x" } }],
       [putTelegram as never, "settings-telegram", { method: "PUT", body: {} }],
     ];
     for (const [handler, action, init] of calls) {
@@ -419,5 +421,91 @@ describe("POST /api/alerts/test", () => {
     expect(body.telegram.configured).toBe(true);
     expect(JSON.stringify(body)).not.toContain("SECRET-TOKEN-VALUE");
     expect(fetchMock).toHaveBeenCalled();
+  });
+});
+
+// The engine caches the store it opened: start from a fresh one that opens this test's store.
+const freshEngine = () => {
+  delete (globalThis as { __obsyAlertEngine?: unknown }).__obsyAlertEngine;
+};
+
+describe("POST /api/alerts/test bodies", () => {
+  beforeEach(freshEngine);
+  const send = (body?: unknown) => call(postTest, "alerts-test", { body });
+
+  it("keeps the empty-body behaviour and reports eventId, kind and stored", async () => {
+    const body = await (await send()).json();
+    expect(body).toMatchObject({ kind: "firing", stored: true, telegram: expect.any(Object) });
+    expect(getStore(":memory:").getAlertEvent(body.eventId)).toMatchObject({ test: true, state: "firing" });
+  });
+
+  it("tests a rule with a severity, an ai event, and resolves it", async () => {
+    getAlertEngine().evaluate(cycle({ at: T0, config: testConfig, system: { memoryPercent: 10 } as never }), defaultAlertsConfig());
+    const rule = await (await send({ ruleId: "host-memory", severity: "info" })).json();
+    expect(getStore(":memory:").getAlertEvent(rule.eventId)).toMatchObject({ ruleId: "host-memory", severity: "info", test: true });
+    const ai = await (await send({ source: "ai", severity: "warning" })).json();
+    expect(getStore(":memory:").getAlertEvent(ai.eventId)).toMatchObject({ source: "ai", test: true });
+    const resolved = await send({ kind: "resolved", eventId: ai.eventId });
+    expect(resolved.status).toBe(200);
+    expect((await resolved.json()).kind).toBe("resolved");
+    expect(getStore(":memory:").getAlertEvent(ai.eventId)!.state).toBe("resolved");
+  });
+
+  it("answers 503 before the first cycle for rule tests, and 413 for an oversized body", async () => {
+    const early = await send({ ruleId: "host-memory" });
+    expect(early.status).toBe(503);
+    expect((await early.json()).error).toMatch(/still loading/);
+    expect((await send({ ruleId: "x".repeat(20_000) })).status).toBe(413);
+  });
+
+  it("answers 400 for bad input, 404 for an unknown test event", async () => {
+    getAlertEngine().evaluate(cycle({ at: T0, config: testConfig, system: { memoryPercent: 10 } as never }), defaultAlertsConfig());
+    for (const bad of [{ kind: "x" }, { severity: "high" }, { source: "engine" }, { nope: 1 }, { ruleId: 5 }, [], { ruleId: "no-such-rule" }, { kind: "resolved" }]) {
+      expect((await send(bad)).status, JSON.stringify(bad)).toBe(400);
+    }
+    expect((await call(postTest, "alerts-test", { body: undefined, headers: {} })).status).toBe(200);
+    expect((await send({ kind: "resolved", eventId: "missing" })).status).toBe(404);
+  });
+});
+
+describe("POST /api/alerts/events/[id]/ack", () => {
+  beforeEach(freshEngine);
+  const ack = (id: string, headers: Record<string, string> = {}) => call(postAck as never, "alerts-ack", { params: { id }, headers });
+
+  it("acks once, is idempotent, records the Tailscale login, and 404s for unknown ids", async () => {
+    const { eventId } = await (await call(postTest, "alerts-test", { body: {} })).json();
+    const first = await ack(eventId, { "tailscale-user-login": "Me@GitHub" });
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({ changed: true, event: { id: eventId, ackedBy: "me@github", ackSource: "web", ackedAt: expect.any(Number) } });
+    const second = await (await ack(eventId)).json();
+    expect(second).toMatchObject({ changed: false, event: { ackedBy: "me@github" } });
+    expect((await ack("missing")).status).toBe(404);
+    expect((await call(postAck as never, null, { params: { id: eventId } })).status).toBe(400);
+  });
+
+  it("defaults the actor to web and rejects bearer tokens", async () => {
+    const { eventId } = await (await call(postTest, "alerts-test", { body: {} })).json();
+    expect((await (await ack(eventId)).json()).event.ackedBy).toBe("web");
+    expect((await ack(eventId, { authorization: "Bearer whatever" })).status).toBe(403);
+  });
+});
+
+describe("test events in history", () => {
+  it("exposes ack/test fields, names AI test events and filters with test=", async () => {
+    const store = getStore(":memory:");
+    store.insertAlertEvent({ id: "real", ruleId: "host-memory", target: "host", severity: "critical", state: "firing", value: 95, threshold: 90, message: "m", source: "engine", startedAt: T0, resolvedAt: null });
+    store.insertAlertEvent({ id: "t1", ruleId: "ai", target: "host", severity: "info", state: "firing", value: null, threshold: null, message: "Test alert\nbody", source: "ai", startedAt: T0, resolvedAt: null, test: true });
+    const ids = async (url: string) => ((await (await getAlerts(new Request(url))).json()).events as { id: string }[]).map((e) => e.id).sort();
+    expect(await ids("http://obsy.test/api/alerts")).toEqual(["real", "t1"]);
+    expect(await ids("http://obsy.test/api/alerts?test=exclude")).toEqual(["real"]);
+    expect(await ids("http://obsy.test/api/alerts?test=only")).toEqual(["t1"]);
+    expect((await getAlerts(new Request("http://obsy.test/api/alerts?test=maybe"))).status).toBe(400);
+    const body = await (await getAlerts(new Request("http://obsy.test/api/alerts"))).json();
+    expect(body.events.find((e: { id: string }) => e.id === "t1")).toMatchObject({ ruleName: "Test alert", test: true, ackedAt: null, ackedBy: null, ackSource: null });
+
+    const evIds = async (q: string) => ((await (await getEvents(new Request(`http://obsy.test/api/alerts/events${q}`))).json()).events as { id: string }[]).map((e) => e.id).sort();
+    expect(await evIds("?test=exclude")).toEqual(["real"]);
+    expect(await evIds("?test=only")).toEqual(["t1"]);
+    expect((await getEvents(new Request("http://obsy.test/api/alerts/events?test=x"))).status).toBe(400);
   });
 });

@@ -18,8 +18,8 @@ export { DEFAULT_RULES, DEFAULT_RULE_IDS, FIXED_THRESHOLD_RULE_IDS } from "./def
 export type { DefaultRule, RulePart } from "./defaults";
 export { expandRules, isMuted, muteCovers, HOST_TARGET } from "./rules";
 export type { ExpandedRule, RuleInstance } from "./rules";
-export { createAlertEngine, eventIdFor, RESOLVE_AFTER_FALSE } from "./engine";
-export type { AlertEngine, AlertEngineDeps, AlertStore, ActiveAlert, RuleView, InstanceView, EngineStatus } from "./engine";
+export { createAlertEngine, eventIdFor, RESOLVE_AFTER_FALSE, TEST_EVENT_PREFIX, TEST_EVENT_SOURCE } from "./engine";
+export type { AlertEngine, AlertEngineDeps, AlertStore, ActiveAlert, RuleView, InstanceView, EngineStatus, AckResult, TestAlertRequest, TestAlertResult, TestAlertError } from "./engine";
 export { createNotificationQueue, GROUP_WINDOW_MS, RETRY_DELAYS_MS } from "./queue";
 export type { NotificationQueue, DeliveryResult, QueueStatus } from "./queue";
 export { LogNotifier, formatNotificationLine } from "./notify/log";

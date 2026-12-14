@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -251,8 +252,8 @@ describe("alerts", () => {
     s.upsertAlertState({ ruleId: "r", target: "t", state: "firing", since: 2, value: 4, lastNotifiedAt: 5 });
     s.upsertAlertState({ ruleId: "r", target: "u", state: "ok", since: 2, value: null, lastNotifiedAt: null });
     expect(s.getAlertStates()).toEqual([
-      { ruleId: "r", target: "t", state: "firing", since: 2, value: 4, lastNotifiedAt: 5 },
-      { ruleId: "r", target: "u", state: "ok", since: 2, value: null, lastNotifiedAt: null },
+      { ruleId: "r", target: "t", state: "firing", since: 2, value: 4, lastNotifiedAt: 5, ackedAt: null },
+      { ruleId: "r", target: "u", state: "ok", since: 2, value: null, lastNotifiedAt: null, ackedAt: null },
     ]);
     s.deleteAlertState("r", "t");
     expect(s.getAlertStates()).toHaveLength(1);
@@ -272,5 +273,109 @@ describe("alerts", () => {
     expect(s.listAlertEvents({ serviceId: "svc" }).map((e) => e.id)).toEqual(["2", "1"]);
     expect(s.listAlertEvents({ state: "resolved" })).toMatchObject([{ id: "1", resolvedAt: 99 }]);
     expect(s.listAlertEvents({ limit: 1 })).toHaveLength(1);
+  });
+});
+
+describe("acks, test alerts and telegram links", () => {
+  const ev = (id: string, over: Record<string, unknown> = {}) => ({
+    id, ruleId: "r", target: "t", severity: "critical", state: "firing", value: 1, threshold: 2,
+    message: "m", source: "engine", startedAt: 1000, resolvedAt: null, ...over,
+  });
+
+  it("migrates a v1 database, keeping rows and defaulting new columns", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "obsy-store-"));
+    const file = path.join(dir, "obsy.db");
+    const raw = new DatabaseSync(file);
+    raw.exec(MIGRATIONS[0]);
+    raw.exec("PRAGMA user_version = 1");
+    raw.exec("INSERT INTO alert_events (id, rule_id, target, severity, state, message, source, started_at) VALUES ('old','r','t','warning','firing','m','engine',5)");
+    raw.exec("INSERT INTO alert_state (rule_id, target, state, since) VALUES ('r','t','firing',5)");
+    raw.close();
+    const s = openStore(file);
+    expect(s.schemaVersion()).toBe(MIGRATIONS.length);
+    expect(MIGRATIONS.length).toBe(2);
+    expect(s.getAlertEvent("old")).toMatchObject({ id: "old", ackedAt: null, ackedBy: null, ackSource: null, test: false });
+    expect(s.getAlertStates()[0]).toMatchObject({ ruleId: "r", ackedAt: null });
+    expect(s.dbStats().rows.telegram_messages).toBe(0);
+    s.close();
+  });
+
+  it("acks first-wins and reports changed", () => {
+    const s = mk();
+    s.insertAlertEvent(ev("a"));
+    const first = s.ackAlertEvent("a", { at: 10, by: "george", source: "telegram" });
+    expect(first?.changed).toBe(true);
+    expect(first?.event).toMatchObject({ ackedAt: 10, ackedBy: "george", ackSource: "telegram" });
+    const second = s.ackAlertEvent("a", { at: 20, by: "other", source: "web" });
+    expect(second?.changed).toBe(false);
+    expect(second?.event).toMatchObject({ ackedAt: 10, ackedBy: "george", ackSource: "telegram" });
+    expect(s.getAlertEvent("a")).toMatchObject({ ackedAt: 10 });
+  });
+
+  it("returns null for an unknown id", () => {
+    const s = mk();
+    expect(s.ackAlertEvent("nope", { at: 1, by: "x", source: "web" })).toBeNull();
+    expect(s.getAlertEvent("nope")).toBeNull();
+  });
+
+  it("ack also sets alert_state.acked_at for the same incident only", () => {
+    const s = mk();
+    s.upsertAlertState({ ruleId: "r", target: "t", state: "firing", since: 1000, value: 1, lastNotifiedAt: 1000 });
+    s.upsertAlertState({ ruleId: "r", target: "other", state: "firing", since: 1000, value: 1, lastNotifiedAt: 1000 });
+    s.insertAlertEvent(ev("a"));
+    s.ackAlertEvent("a", { at: 50, by: "u", source: "web" });
+    const byTarget = Object.fromEntries(s.getAlertStates().map((r) => [r.target, r.ackedAt]));
+    expect(byTarget).toEqual({ t: 50, other: null });
+    // a plain engine upsert for the same incident keeps the ack
+    s.upsertAlertState({ ruleId: "r", target: "t", state: "firing", since: 1000, value: 2, lastNotifiedAt: 2000 });
+    expect(s.getAlertStates().find((r) => r.target === "t")?.ackedAt).toBe(50);
+    // a new incident clears it
+    s.upsertAlertState({ ruleId: "r", target: "t", state: "firing", since: 3000, value: 2, lastNotifiedAt: 3000 });
+    expect(s.getAlertStates().find((r) => r.target === "t")?.ackedAt).toBeNull();
+    // a different incident's state row is not touched by an old event's ack
+    s.insertAlertEvent(ev("b", { startedAt: 1000, target: "t" }));
+    s.ackAlertEvent("b", { at: 60, by: "u", source: "web" });
+    expect(s.getAlertStates().find((r) => r.target === "t")?.ackedAt).toBeNull();
+  });
+
+  it("acking a test event never touches alert_state, even with the same rule, target and start", () => {
+    const s = mk();
+    s.upsertAlertState({ ruleId: "r", target: "t", state: "firing", since: 1000, value: 1, lastNotifiedAt: 1000 });
+    s.insertAlertEvent(ev("test-x", { ruleId: "r", target: "t", startedAt: 1000, test: true, source: "test" }));
+    expect(s.ackAlertEvent("test-x", { at: 50, by: "u", source: "web" })).toMatchObject({ changed: true, event: { ackedAt: 50, test: true } });
+    expect(s.getAlertStates()[0].ackedAt).toBeNull();
+  });
+
+  it("round-trips telegram message links both ways", () => {
+    const s = mk();
+    s.linkTelegramMessage({ chatId: "c1", messageId: 7, eventIds: ["a", "b"], sentAt: 100 });
+    s.linkTelegramMessage({ chatId: "c2", messageId: 9, eventIds: ["a"], sentAt: 200 });
+    s.linkTelegramMessage({ chatId: "c1", messageId: 7, eventIds: ["a"], sentAt: 100 }); // idempotent
+    expect(s.telegramMessagesForEvent("a")).toEqual([
+      { chatId: "c1", messageId: 7 },
+      { chatId: "c2", messageId: 9 },
+    ]);
+    expect(s.telegramMessagesForEvent("zzz")).toEqual([]);
+    expect(s.eventsForTelegramMessage("c1", 7)).toEqual(["a", "b"]);
+    expect(s.eventsForTelegramMessage("c1", 8)).toEqual([]);
+  });
+
+  it("filters listAlertEvents by test", () => {
+    const s = mk();
+    s.insertAlertEvent(ev("real", { startedAt: 1 }));
+    s.insertAlertEvent(ev("test-1", { startedAt: 2, test: true, source: "test" }));
+    expect(s.getAlertEvent("test-1")?.test).toBe(true);
+    expect(s.listAlertEvents({}).map((e) => e.id).sort()).toEqual(["real", "test-1"]);
+    expect(s.listAlertEvents({ test: false }).map((e) => e.id)).toEqual(["real"]);
+    expect(s.listAlertEvents({ test: true }).map((e) => e.id)).toEqual(["test-1"]);
+  });
+
+  it("maintenance prunes old telegram messages", () => {
+    const s = mk();
+    s.linkTelegramMessage({ chatId: "c", messageId: 1, eventIds: ["a"], sentAt: NOW - 400 * DAY_MS });
+    s.linkTelegramMessage({ chatId: "c", messageId: 2, eventIds: ["b"], sentAt: NOW - DAY_MS });
+    expect(s.runMaintenance(NOW).deletedTelegramMessages).toBe(1);
+    expect(s.dbStats().rows.telegram_messages).toBe(1);
+    expect(s.eventsForTelegramMessage("c", 2)).toEqual(["b"]);
   });
 });

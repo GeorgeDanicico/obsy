@@ -20,7 +20,7 @@ flowchart LR
 - **Services.** Group containers and HTTP/TCP checks into services. Add them from the UI (with Docker discovery) or in `services.json`.
 - **Host metrics.** CPU, memory, disk, network, load and top processes, with history up to 90 days.
 - **Logs.** Search `docker logs` by time, level, text or request id. Follow one container live. Request rate, error rate, p50/p95 and worker heartbeat come from the log lines.
-- **Alerts.** 12 default rules that need no configuration, plus custom rules, overrides and mutes. Notifications go to Telegram (with quiet hours), a signed webhook and the server log.
+- **Alerts.** 12 default rules that need no configuration, plus custom rules, overrides and mutes. Notifications go to Telegram (with quiet hours), a signed webhook and the server log. Acknowledge an alert with the ✅ Ack button in Telegram or on the Alerts page, and send test alerts of different kinds from the Alerts page.
 - **Container restarts** from the UI (can be turned off).
 - **AI hooks.** A read-only API token, a webhook, and an AI token that lets an agent raise its own alerts.
 - **Small.** One Node.js process, no external database, no dependencies other than `next`, `react` and `react-dom`. Target memory use: under about 100 MB.
@@ -115,7 +115,8 @@ All state is in one folder: `~/.config/obsy` on the host, mounted at `/config` i
 
 | Variable | Purpose |
 | --- | --- |
-| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Telegram alerts |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Telegram alerts and ack buttons. Obsy polls Telegram itself, so no public URL is needed. |
+| `TELEGRAM_ALLOWED_USER_IDS` | Optional: comma-separated numeric Telegram user ids that may tap ack buttons |
 | `OBSY_OWNER_LOGIN` | Only this Tailscale login can change Obsy |
 | `OBSY_API_TOKEN` | Read-only API token for scripts and agents |
 | `OBSY_AI_TOKEN` | Lets an agent raise and resolve AI events |

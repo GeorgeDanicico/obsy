@@ -103,7 +103,8 @@ The legacy `apps.json` mount is for the one-time migration. After the migration,
 | `OBSY_PUBLIC_URL` | optional | — | Base URL for links in Telegram messages, e.g. `https://vps.tailnet.ts.net` |
 | `OBSY_TIMEZONE` | optional | `Europe/Berlin` | Time zone for Telegram times and quiet hours |
 | `TELEGRAM_BOT_TOKEN` | `secrets.env` | — | Telegram bot |
-| `TELEGRAM_CHAT_ID` | `secrets.env` | — | Telegram chat |
+| `TELEGRAM_CHAT_ID` | `secrets.env` | — | Telegram chat. Obsy accepts ack button taps only from this chat. |
+| `TELEGRAM_ALLOWED_USER_IDS` | `secrets.env` | — | Comma-separated numeric Telegram user ids (not usernames) that may tap ack buttons. Unset or blank: anyone in the chat. Set with no valid id: nobody. |
 | `OBSY_TELEGRAM_API_BASE` | optional | `https://api.telegram.org` | Telegram API base (tests, proxies) |
 | `OBSY_API_TOKEN` | `secrets.env` | — | Read token |
 | `OBSY_AI_TOKEN` | `secrets.env` | — | AI events token |
@@ -113,6 +114,24 @@ The legacy `apps.json` mount is for the one-time migration. After the migration,
 | `OBSY_APPS_CONFIG_FILE` | compose (host shell), legacy | `./config/apps.json` | Host file mounted as the v1 apps file |
 
 Obsy reads the environment at start. After a change to `secrets.env`, recreate the container: `docker compose up -d`.
+
+### 4.1 Telegram bot and the updates poller
+
+Obsy uses one bot for the alerts and for the ack buttons. The ack buttons need the updates poller:
+
+- **No public URL needed.** Obsy long-polls the Bot API `getUpdates` with the bot token, over an outgoing HTTPS connection to `api.telegram.org`. You do not need a webhook, a reverse proxy or an open port for this.
+- **Use the token in one poller only.** Each update is handed to whichever poller asks first. Do not run another program that calls `getUpdates` with the same token, and do not set a webhook for the bot. Otherwise Obsy logs `409 Conflict` and the ack buttons stop working. To check and fix:
+
+  ```bash
+  curl -s "https://api.telegram.org/bot<TOKEN>/getWebhookInfo"   # a non-empty "url" means a webhook is set
+  curl -s "https://api.telegram.org/bot<TOKEN>/deleteWebhook"     # removes the webhook
+  ```
+
+  If another program polls the bot, stop it, or give it its own bot.
+- **Who may ack.** Taps are accepted only from `TELEGRAM_CHAT_ID`. With `TELEGRAM_ALLOWED_USER_IDS` set, only those numeric user ids may ack. Use the numeric id, not the `@username`. Example: `TELEGRAM_ALLOWED_USER_IDS=123456789,987654321`.
+- **After a restart.** A tap on a message older than 10 minutes, received right after start, is answered "Expired, tap again". Tap the button of a newer message, or use the **Acknowledge** button on the Alerts page.
+- **Status.** Settings → Telegram shows the `updates` part: whether polling runs and the last error.
+- **Bad token.** A `401` from Telegram stops polling until Obsy restarts, and the ack buttons stop working. Fix `TELEGRAM_BOT_TOKEN` in `secrets.env`, then run `docker compose up -d`.
 
 ## 5. Install procedure
 
@@ -147,8 +166,20 @@ All state is in the config directory. Back it up like any other data.
 | --- | --- | --- |
 | `services.json`, `alerts.json` | Yes | Small. Obsy also keeps 10 versions in `backups/`. |
 | `secrets.env` | Yes, securely | Contains tokens. |
-| `obsy.db` | Optional | History only. For a consistent copy, stop the container, or copy `obsy.db`, `obsy.db-wal` and `obsy.db-shm` together. |
+| `obsy.db` | Yes | History, alert events, acknowledgements and the Telegram message links. For a consistent copy while Obsy runs, use SQLite's `.backup` (below). Or stop the container, and copy `obsy.db`, `obsy.db-wal` and `obsy.db-shm` together. |
 | `backups/` | Optional | |
+
+`obsy.db` lives in the config folder, which is a bind mount. A redeploy (`docker compose up -d --build`) recreates the container, but the file stays. Only the image changes.
+
+Back up the database with SQLite's backup command. It needs the `sqlite3` program on the host (the Obsy image does not contain it):
+
+```bash
+mkdir -p ~/backups
+cd ~/.config/obsy
+sqlite3 obsy.db ".backup '$HOME/backups/obsy-$(date +%F).db'"
+```
+
+Back it up before you upgrade Obsy. The first start with this version migrates `obsy.db` to schema version 2 (`PRAGMA user_version = 2`), which adds the acknowledgement and test-alert columns and the `telegram_messages` table.
 
 To restore a JSON file, copy a backup over it. Obsy loads it automatically.
 
@@ -166,6 +197,10 @@ Start on the **Settings** page. It shows the state of each part. Then read the c
 | An HTTP check always fails with `ECONNREFUSED` | The URL is not reachable from inside the Obsy container (port bound to `127.0.0.1` on the host) | Put Obsy on the application's Docker network and use `http://<container>:<port>`. See [network reachability](08-service-management.md#4-network-reachability-docker-networkts). |
 | No Telegram messages | Token or chat id not set; Telegram disabled; quiet hours | Settings → Telegram shows "configured", the bot name and the last error. Use the test button. |
 | Telegram error "chat not found" | Wrong `TELEGRAM_CHAT_ID`, or the bot was never started in the chat | Send `/start` to the bot, then check the chat id. |
+| Ack buttons do nothing; log shows `409 Conflict` | A webhook is set for the bot, or another process polls it | Delete the webhook, or stop the other poller. See [section 4.1](#41-telegram-bot-and-the-updates-poller). |
+| Ack buttons do nothing; log shows `401` | The bot token is refused. Polling has stopped until restart | Fix `TELEGRAM_BOT_TOKEN` in `secrets.env`, then `docker compose up -d`. |
+| Ack answers "Not allowed" | The tap came from another chat, or the user is not in `TELEGRAM_ALLOWED_USER_IDS` | Check `TELEGRAM_CHAT_ID` and the numeric ids. Then `docker compose up -d`. |
+| Ack answers "Expired, tap again" | The message is older than 10 minutes, and Obsy has just started | Tap the button of a new message, or use **Acknowledge** on the Alerts page. |
 | No request metrics for a service | The app does not write JSON `request` lines, or `logs.requestMetrics` is `false` | See [log metrics](07-logs.md#51-what-the-application-must-log). |
 | "No tick in 15 min" for a worker | The worker is stuck, or it does not write `tick` lines | Read the worker log on the Logs page. |
 | Logs answer 429 | More than 2 reads (plus 8 waiting, each for at most 15 s) or more than 3 live tails at the same time | Wait, or close live tails in other tabs. |

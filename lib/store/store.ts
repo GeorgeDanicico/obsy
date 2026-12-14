@@ -218,7 +218,7 @@ function createStore(db: DatabaseSync, filePath: string, inMemory: boolean): Sto
     const cutoff = hourFloor(now - RETENTION.rawMs);
     const hourlyCutoff = now - RETENTION.hourlyMs;
     const eventsCutoff = now - RETENTION.alertEventsMs;
-    const res: MaintenanceResult = { rolledUpHours: 0, deletedRaw: 0, deletedHourly: 0, deletedAlertEvents: 0 };
+    const res: MaintenanceResult = { rolledUpHours: 0, deletedRaw: 0, deletedHourly: 0, deletedAlertEvents: 0, deletedTelegramMessages: 0 };
     tx(() => {
       for (const d of DESCS) res.rolledUpHours += rollup(d, cutoff);
       res.rolledUpHours += Number(
@@ -234,6 +234,9 @@ function createStore(db: DatabaseSync, filePath: string, inMemory: boolean): Sto
       }
       res.deletedAlertEvents = Number(
         stmt("DELETE FROM alert_events WHERE started_at < ?").run(eventsCutoff).changes,
+      );
+      res.deletedTelegramMessages = Number(
+        stmt("DELETE FROM telegram_messages WHERE sent_at < ?").run(eventsCutoff).changes,
       );
     });
     try {
@@ -268,6 +271,10 @@ function createStore(db: DatabaseSync, filePath: string, inMemory: boolean): Sto
       source: String(r.source ?? ""),
       startedAt: Number(r.started_at),
       resolvedAt: num(r.resolved_at),
+      ackedAt: num(r.acked_at),
+      ackedBy: r.acked_by === null || r.acked_by === undefined ? null : String(r.acked_by),
+      ackSource: r.ack_source === null || r.ack_source === undefined ? null : String(r.ack_source),
+      test: Number(r.test) === 1,
     };
   }
 
@@ -416,11 +423,21 @@ function createStore(db: DatabaseSync, filePath: string, inMemory: boolean): Sto
     },
 
     upsertAlertState(s) {
+      // acked_at semantics: an explicit ackedAt (including null) is stored as given. When omitted, the stored
+      // ack is kept while the same firing incident continues (same `since`, still firing) and cleared when the
+      // incident changes, so a plain engine upsert never wipes an ack by accident but a new incident starts un-acked.
       stmt(
-        `INSERT INTO alert_state (rule_id, target, state, since, value, last_notified_at) VALUES (?,?,?,?,?,?)
+        `INSERT INTO alert_state (rule_id, target, state, since, value, last_notified_at, acked_at) VALUES (?,?,?,?,?,?,?)
          ON CONFLICT(rule_id, target) DO UPDATE SET state = excluded.state, since = excluded.since,
-           value = excluded.value, last_notified_at = excluded.last_notified_at`,
-      ).run(s.ruleId, s.target, s.state, s.since, nz(s.value), s.lastNotifiedAt ?? null);
+           value = excluded.value, last_notified_at = excluded.last_notified_at,
+           acked_at = CASE
+             WHEN ? THEN excluded.acked_at
+             WHEN excluded.state = 'firing' AND alert_state.state = 'firing' AND excluded.since = alert_state.since THEN alert_state.acked_at
+             ELSE NULL END`,
+      ).run(
+        s.ruleId, s.target, s.state, s.since, nz(s.value), s.lastNotifiedAt ?? null, s.ackedAt ?? null,
+        s.ackedAt !== undefined ? 1 : 0,
+      );
     },
     getAlertStates() {
       return all("SELECT * FROM alert_state ORDER BY rule_id, target").map(
@@ -431,6 +448,7 @@ function createStore(db: DatabaseSync, filePath: string, inMemory: boolean): Sto
           since: Number(r.since),
           value: num(r.value),
           lastNotifiedAt: num(r.last_notified_at),
+          ackedAt: num(r.acked_at),
         }),
       );
     },
@@ -439,9 +457,12 @@ function createStore(db: DatabaseSync, filePath: string, inMemory: boolean): Sto
     },
     insertAlertEvent(e) {
       stmt(
-        `INSERT OR REPLACE INTO alert_events (id, rule_id, target, severity, state, value, threshold, message, source, started_at, resolved_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-      ).run(e.id, e.ruleId, e.target, e.severity, e.state, nz(e.value), nz(e.threshold), e.message, e.source, e.startedAt, e.resolvedAt ?? null);
+        `INSERT OR REPLACE INTO alert_events (id, rule_id, target, severity, state, value, threshold, message, source, started_at, resolved_at, acked_at, acked_by, ack_source, test)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      ).run(
+        e.id, e.ruleId, e.target, e.severity, e.state, nz(e.value), nz(e.threshold), e.message, e.source, e.startedAt,
+        e.resolvedAt ?? null, e.ackedAt ?? null, e.ackedBy ?? null, e.ackSource ?? null, e.test ? 1 : 0,
+      );
     },
     resolveAlertEvent(id, resolvedAt) {
       stmt("UPDATE alert_events SET state = 'resolved', resolved_at = ? WHERE id = ?").run(resolvedAt, id);
@@ -457,6 +478,10 @@ function createStore(db: DatabaseSync, filePath: string, inMemory: boolean): Sto
         params.source = q.source;
         where.push("source = :source");
       }
+      if (q.test !== undefined) {
+        params.test = q.test ? 1 : 0;
+        where.push("test = :test");
+      }
       if (q.serviceId) {
         // target is the service id itself or "<serviceId>:<detail>" / "<serviceId>/<detail>"
         const esc = q.serviceId.replace(/[\\%_]/g, (m) => `\\${m}`);
@@ -467,6 +492,46 @@ function createStore(db: DatabaseSync, filePath: string, inMemory: boolean): Sto
       }
       const sql = `SELECT * FROM alert_events ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY started_at DESC, id LIMIT :limit`;
       return all(sql, params).map(mapAlertEvent);
+    },
+
+    getAlertEvent(id) {
+      const r = get("SELECT * FROM alert_events WHERE id = :id", { id });
+      return r ? mapAlertEvent(r) : null;
+    },
+    ackAlertEvent(id, ack) {
+      return tx(() => {
+        const res = stmt(
+          "UPDATE alert_events SET acked_at = ?, acked_by = ?, ack_source = ? WHERE id = ? AND acked_at IS NULL",
+        ).run(ack.at, ack.by, ack.source, id);
+        const row = get("SELECT * FROM alert_events WHERE id = :id", { id });
+        if (!row) return null;
+        const event = mapAlertEvent(row);
+        const changed = Number(res.changes) > 0;
+        // Only the same firing incident: state firing and since = the event's start. Test events share a real
+        // rule and target but are never a tracked incident, so they never touch alert_state.
+        if (changed && !event.test) {
+          stmt(
+            "UPDATE alert_state SET acked_at = ? WHERE rule_id = ? AND target = ? AND state = 'firing' AND since = ? AND acked_at IS NULL",
+          ).run(ack.at, event.ruleId, event.target, event.startedAt);
+        }
+        return { event, changed };
+      });
+    },
+    linkTelegramMessage(l) {
+      const st = stmt("INSERT OR IGNORE INTO telegram_messages (chat_id, message_id, event_id, sent_at) VALUES (?,?,?,?)");
+      tx(() => {
+        for (const eventId of l.eventIds) st.run(l.chatId, l.messageId, eventId, l.sentAt);
+      });
+    },
+    telegramMessagesForEvent(eventId) {
+      return all("SELECT chat_id, message_id FROM telegram_messages WHERE event_id = :eventId ORDER BY sent_at, message_id", { eventId }).map(
+        (r) => ({ chatId: String(r.chat_id), messageId: Number(r.message_id) }),
+      );
+    },
+    eventsForTelegramMessage(chatId, messageId) {
+      return all("SELECT event_id FROM telegram_messages WHERE chat_id = :chatId AND message_id = :messageId ORDER BY event_id", { chatId, messageId }).map((r) =>
+        String(r.event_id),
+      );
     },
 
     dbStats(): DbStats {

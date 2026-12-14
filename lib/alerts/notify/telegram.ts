@@ -1,10 +1,21 @@
-// Telegram notifier: one sendMessage per batch, quiet hours, readable errors. The bot token never leaves this file.
+// Telegram notifier: one sendMessage per batch, quiet hours, readable errors, ack buttons and message edits.
+// The bot token never leaves this file: callers get `api()`, which signs requests without exposing it.
 
 import os from "node:os";
 
 import { getAlertsConfig, resolveAlertsConfig, type ResolvedAlertsConfig } from "../config";
 import type { AlertNotification, Notifier } from "../types";
-import { formatBatch, formatQuietSummary, minutesOfDay, type FormatOptions } from "./format";
+import {
+  ackKeyboard,
+  appendLines,
+  formatAckLine,
+  formatBatch,
+  formatQuietSummary,
+  minutesOfDay,
+  remainingAckKeyboard,
+  type FormatOptions,
+  type InlineKeyboard,
+} from "./format";
 
 export const DEFAULT_API_BASE = "https://api.telegram.org";
 export const REQUEST_TIMEOUT_MS = 10_000;
@@ -16,6 +27,35 @@ export const MAX_HELD = 100;
  * wall-clock minutes is an hour off across a DST change (spring forward: the summary would come an hour late).
  */
 export const MAX_TIMER_MS = 30 * 60_000;
+/** Sent messages (HTML + keyboard) remembered for later edits; the oldest is forgotten first. */
+export const MAX_REMEMBERED_MESSAGES = 200;
+
+/** Where sent alert messages are recorded (the runtime wires the store's `telegram_messages`). */
+export type TelegramMessageLog = {
+  link(chatId: string, messageId: number, eventIds: string[], sentAt: number): void;
+  /** Oldest first. */
+  forEvent(eventId: string): { chatId: string; messageId: number }[];
+};
+
+export type TelegramResponse = { ok: boolean; status: number; body: unknown };
+
+/** Signed Bot API access for code outside this module (the updates poller): the token itself is never exposed. */
+export type TelegramBotApi = {
+  /** Both TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are set. */
+  configured(): boolean;
+  /** The configured TELEGRAM_CHAT_ID, or null. */
+  chatId(): string | null;
+  /**
+   * POSTs `method` with a JSON body. Resolves with any HTTP status (check `ok`); rejects on network errors, timeout
+   * (default 10 s) or `signal` abort, with the token scrubbed from the message. Rejects when not configured.
+   */
+  request(method: string, body?: unknown, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<TelegramResponse>;
+  /** A readable, token-free message for a non-ok response. */
+  describeError(status: number, body: unknown): string;
+};
+
+type Credentials = { token: string; chatId: string };
+type SendExtras = { keyboard?: InlineKeyboard; replyTo?: number };
 
 export type TelegramStatus = {
   configured: boolean;
@@ -25,6 +65,15 @@ export type TelegramStatus = {
   lastSentAt: string | null;
   lastError: { message: string; at: string } | null;
   heldCount: number;
+  /** The updates poller (ack buttons), once the runtime attached one. */
+  updates?: TelegramUpdatesStatus;
+};
+
+/** Status of the getUpdates poller that receives ack button taps (see telegram-updates.ts). */
+export type TelegramUpdatesStatus = {
+  running: boolean;
+  lastPollAt: string | null;
+  lastError: { message: string; at: string } | null;
 };
 
 type ChannelSettings = ResolvedAlertsConfig["channels"]["telegram"];
@@ -41,7 +90,11 @@ export type TelegramNotifierOptions = {
   /** Schedules the end-of-quiet-hours flush. Default: an unref'd setTimeout. */
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
+  /** Records which alert events a sent message carries. Default: a no-op. Errors are logged, never fail a delivery. */
+  messages?: TelegramMessageLog;
 };
+
+const NO_MESSAGES: TelegramMessageLog = { link: () => {}, forEvent: () => [] };
 
 async function defaultChannel(): Promise<ChannelSettings> {
   try {
@@ -72,6 +125,9 @@ export class TelegramNotifier implements Notifier {
   private readonly log: (message: string) => void;
   private readonly setTimer: (fn: () => void, ms: number) => unknown;
   private readonly clearTimer: (handle: unknown) => void;
+  private readonly messages: TelegramMessageLog;
+  /** `${chatId}:${messageId}` → what was sent, for markAcknowledged. Map order = age. */
+  private readonly sent = new Map<string, { html: string; keyboard: InlineKeyboard }>();
 
   private held: AlertNotification[] = [];
   private resolvedOvernight: string[] = [];
@@ -80,6 +136,7 @@ export class TelegramNotifier implements Notifier {
   private loggedMissing = false;
   private lastEnabled = true;
   private timer: unknown = null;
+  private updatesStatus: (() => TelegramUpdatesStatus) | null = null;
 
   constructor(options: TelegramNotifierOptions = {}) {
     this.fetchImpl = options.fetch ?? ((input, init) => fetch(input, init));
@@ -98,11 +155,12 @@ export class TelegramNotifier implements Notifier {
         return handle;
       });
     this.clearTimer = options.clearTimer ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
+    this.messages = options.messages ?? NO_MESSAGES;
   }
 
   // ---- configuration ----
 
-  private credentials(): { token: string; chatId: string } | null {
+  private credentials(): Credentials | null {
     const token = this.env.TELEGRAM_BOT_TOKEN?.trim();
     const chatId = this.env.TELEGRAM_CHAT_ID?.trim();
     return token && chatId ? { token, chatId } : null;
@@ -125,7 +183,13 @@ export class TelegramNotifier implements Notifier {
       lastSentAt: this.lastSentAt === null ? null : new Date(this.lastSentAt).toISOString(),
       lastError: this.lastError ? { message: this.lastError.message, at: new Date(this.lastError.at).toISOString() } : null,
       heldCount: this.held.length,
+      ...(this.updatesStatus ? { updates: this.updatesStatus() } : {}),
     };
+  }
+
+  /** Includes the updates poller's status in `status()` (the runtime wires it). */
+  setUpdatesStatus(source: (() => TelegramUpdatesStatus) | null): void {
+    this.updatesStatus = source;
   }
 
   /** Calls getMe: the bot username for the Settings page. */
@@ -166,7 +230,46 @@ export class TelegramNotifier implements Notifier {
       else immediate.push(n);
     }
     if (quiet) this.armTimer(settings);
-    if (immediate.length) await this.send(credentials, formatBatch(immediate, this.formatOptions()), immediate.some((n) => n.test));
+    if (immediate.length) await this.sendBatch(credentials, immediate);
+  }
+
+  private async sendBatch(credentials: Credentials, batch: AlertNotification[]) {
+    const text = formatBatch(batch, this.formatOptions());
+    const isTest = batch.some((n) => n.test);
+    const buttons = ackKeyboard(batch);
+    const replyTo = buttons ? undefined : this.replyTarget(credentials.chatId, batch);
+    const sent = await this.send(credentials, text, isTest, { keyboard: buttons?.keyboard, replyTo });
+    if (sent && buttons) this.linkSent(credentials.chatId, sent.messageId, text, sent.keyboardSent ? buttons : { ...buttons, keyboard: [] });
+  }
+
+  /** A resolved-only batch for one event threads under the most recent message of that event in the configured chat. */
+  private replyTarget(chatId: string, batch: readonly AlertNotification[]): number | undefined {
+    if (!batch.length || batch.some((n) => n.kind !== "resolved")) return undefined;
+    const eventId = batch[0].eventId;
+    if (!eventId || batch.some((n) => n.eventId !== eventId)) return undefined;
+    try {
+      const linked = this.messages.forEvent(eventId).filter((m) => m.chatId === chatId);
+      return linked.length ? linked[linked.length - 1].messageId : undefined;
+    } catch (error) {
+      this.log(`telegram: could not look up the alert message to reply to: ${this.errorText(error, null)}`);
+      return undefined;
+    }
+  }
+
+  private linkSent(chatId: string, messageId: number, html: string, buttons: { keyboard: InlineKeyboard; eventIds: string[] }) {
+    this.remember(chatId, messageId, html, buttons.keyboard);
+    try {
+      this.messages.link(chatId, messageId, buttons.eventIds, this.now());
+    } catch (error) {
+      this.log(`telegram: could not record the sent message: ${this.errorText(error, null)}`);
+    }
+  }
+
+  private remember(chatId: string, messageId: number, html: string, keyboard: InlineKeyboard) {
+    const id = `${chatId}:${messageId}`;
+    this.sent.delete(id);
+    this.sent.set(id, { html, keyboard });
+    while (this.sent.size > MAX_REMEMBERED_MESSAGES) this.sent.delete(this.sent.keys().next().value as string);
   }
 
   private hold(n: AlertNotification) {
@@ -225,15 +328,17 @@ export class TelegramNotifier implements Notifier {
     }
   }
 
-  private async flushHeld(credentials: { token: string; chatId: string }, rethrow: boolean) {
+  private async flushHeld(credentials: Credentials, rethrow: boolean) {
     if (this.timer !== null) {
       this.clearTimer(this.timer);
       this.timer = null;
     }
     if (!this.held.length && !this.resolvedOvernight.length) return;
     const text = formatQuietSummary(this.held, this.resolvedOvernight, this.formatOptions());
+    const buttons = ackKeyboard(this.held);
     try {
-      await this.send(credentials, text, false);
+      const sent = await this.send(credentials, text, false, { keyboard: buttons?.keyboard });
+      if (sent && buttons) this.linkSent(credentials.chatId, sent.messageId, text, sent.keyboardSent ? buttons : { ...buttons, keyboard: [] });
       this.held = [];
       this.resolvedOvernight = [];
     } catch (error) {
@@ -242,15 +347,26 @@ export class TelegramNotifier implements Notifier {
     }
   }
 
-  private async send(credentials: { token: string; chatId: string }, text: string, isTest: boolean): Promise<void> {
-    const body = { chat_id: credentials.chatId, text, parse_mode: "HTML", disable_web_page_preview: true };
-    let response: { ok: boolean; status: number; body: unknown };
+  /**
+   * Returns the sent `message_id` and whether the keyboard went with it (null when Telegram refused the message with a
+   * non-retryable 4xx, or did not return an id). A 400 about the keyboard is retried once without it: the alert matters more.
+   */
+  private async send(credentials: Credentials, text: string, isTest: boolean, extras: SendExtras = {}): Promise<{ messageId: number; keyboardSent: boolean } | null> {
+    const body: Record<string, unknown> = { chat_id: credentials.chatId, text, parse_mode: "HTML", disable_web_page_preview: true };
+    if (extras.keyboard?.length) body.reply_markup = { inline_keyboard: extras.keyboard };
+    if (extras.replyTo !== undefined) body.reply_parameters = { message_id: extras.replyTo, allow_sending_without_reply: true };
+    let response: TelegramResponse;
     try {
       response = await this.request(credentials.token, "sendMessage", body);
       if (response.status === 429) {
         const wait = Number((response.body as { parameters?: { retry_after?: number } }).parameters?.retry_after ?? 1);
         if (wait > MAX_RETRY_AFTER_S) throw new Error(`Telegram rate limit: retry after ${wait} s`);
         await this.sleep((Number.isFinite(wait) ? wait : 1) * 1000);
+        response = await this.request(credentials.token, "sendMessage", body);
+      }
+      if (response.status === 400 && body.reply_markup && /markup|button|keyboard/i.test(String((response.body as { description?: string } | null)?.description ?? ""))) {
+        this.log(`telegram: ${this.describeHttpError(response.status, response.body)}; sending without ack buttons`);
+        delete body.reply_markup;
         response = await this.request(credentials.token, "sendMessage", body);
       }
     } catch (error) {
@@ -261,7 +377,8 @@ export class TelegramNotifier implements Notifier {
     if (response.ok) {
       this.lastSentAt = this.now();
       this.lastError = null;
-      return;
+      const messageId = Number((response.body as { result?: { message_id?: unknown } } | null)?.result?.message_id);
+      return Number.isSafeInteger(messageId) ? { messageId, keyboardSent: body.reply_markup !== undefined } : null;
     }
     const message = this.describeHttpError(response.status, response.body);
     this.lastError = { message, at: this.now() };
@@ -269,7 +386,7 @@ export class TelegramNotifier implements Notifier {
     if (response.status >= 400 && response.status < 500 && response.status !== 429) {
       this.log(`telegram: ${message}`);
       if (isTest) throw new Error(message);
-      return;
+      return null;
     }
     throw new Error(message);
   }
@@ -283,13 +400,31 @@ export class TelegramNotifier implements Notifier {
     return `Telegram API error ${status}${description ? `: ${description}` : ""}`;
   }
 
-  private scrub(message: string, token: string): string {
-    return message.split(token).join("***").replace(/bot\d+:[A-Za-z0-9_-]+/g, "bot***");
+  private scrub(message: string, token: string | null): string {
+    return (token ? message.split(token).join("***") : message).replace(/bot\d+:[A-Za-z0-9_-]+/g, "bot***");
   }
 
-  private async request(token: string, method: string, body: unknown): Promise<{ ok: boolean; status: number; body: unknown }> {
+  private errorText(error: unknown, token: string | null): string {
+    const message = error instanceof Error ? error.message : String(error);
+    return this.scrub(message, token);
+  }
+
+  private async request(
+    token: string,
+    method: string,
+    body: unknown,
+    options: { timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<TelegramResponse> {
+    const timeoutMs = options.timeoutMs ?? this.timeoutMs;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+    const onAbort = () => controller.abort();
+    if (options.signal?.aborted) controller.abort();
+    else options.signal?.addEventListener("abort", onAbort, { once: true });
     try {
       const response = await this.fetchImpl(`${this.apiBase()}/bot${token}/${method}`, {
         method: "POST",
@@ -305,11 +440,89 @@ export class TelegramNotifier implements Notifier {
       }
       return { ok: response.ok, status: response.status, body: parsed };
     } catch (error) {
-      if (controller.signal.aborted) throw new Error(`Telegram request timed out after ${Math.round(this.timeoutMs / 1000)} s`);
+      if (timedOut) throw new Error(`Telegram request timed out after ${Math.round(timeoutMs / 1000)} s`);
+      if (controller.signal.aborted) throw new Error("Telegram request aborted");
       const cause = (error as { cause?: { code?: string } })?.cause?.code;
       throw new Error(`Telegram request failed: ${error instanceof Error ? error.message : String(error)}${cause ? ` (${cause})` : ""}`);
     } finally {
       clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
+  // ---- acknowledgements (used by the updates poller) ----
+
+  /** Token-free Bot API access. Credentials are read on every call, like the notifier itself. */
+  api(): TelegramBotApi {
+    return {
+      configured: () => this.credentials() !== null,
+      chatId: () => this.credentials()?.chatId ?? null,
+      request: async (method, body, options) => {
+        const credentials = this.credentials();
+        if (!credentials) throw new Error("TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID are not set");
+        try {
+          return await this.request(credentials.token, method, body, options);
+        } catch (error) {
+          throw new Error(this.errorText(error, credentials.token));
+        }
+      },
+      describeError: (status, body) => this.describeHttpError(status, body),
+    };
+  }
+
+  /** "✅ Acknowledged by @george at 14:02" in OBSY_TIMEZONE (HTML, escaped), for `markAcknowledged`. */
+  ackLine(by: string, at: number, what?: string): string {
+    return formatAckLine(by, at, this.env.OBSY_TIMEZONE, what);
+  }
+
+  /** Answers a button tap (stops the client's spinner). Never throws; false when it failed. */
+  async answerCallback(callbackQueryId: string, text?: string): Promise<boolean> {
+    const body: Record<string, unknown> = { callback_query_id: callbackQueryId };
+    if (text) body.text = Array.from(text).slice(0, 200).join(""); // by code point: never half an emoji
+    return this.edit("answerCallbackQuery", body);
+  }
+
+  /**
+   * After an ack: appends `ackLines` (HTML, e.g. from `ackLine`) to the message and keeps only the buttons of
+   * `remainingEventIds` ("Ack all" only while 2+ remain; none → keyboard removed). Without the original message in
+   * memory (restart, evicted) the text cannot be rebuilt: only the keyboard is removed, and only when nothing remains.
+   * Never throws; "message is not modified" counts as success. Returns false when Telegram refused or was unreachable.
+   */
+  async markAcknowledged(chatId: string, messageId: number, ackLines: string[], remainingEventIds: string[]): Promise<boolean> {
+    const id = `${chatId}:${messageId}`;
+    const original = this.sent.get(id);
+    if (!original) {
+      if (remainingEventIds.length) return true;
+      return this.edit("editMessageReplyMarkup", { chat_id: chatId, message_id: messageId, reply_markup: { inline_keyboard: [] } });
+    }
+    const keyboard = remainingAckKeyboard(original.keyboard, remainingEventIds);
+    const html = appendLines(original.html, ackLines);
+    let ok: boolean;
+    if (html !== original.html) {
+      // One call: editMessageText without reply_markup would drop the keyboard, so it carries the new one.
+      const body: Record<string, unknown> = { chat_id: chatId, message_id: messageId, text: html, parse_mode: "HTML", disable_web_page_preview: true };
+      if (keyboard.length) body.reply_markup = { inline_keyboard: keyboard };
+      ok = await this.edit("editMessageText", body);
+    } else {
+      ok = await this.edit("editMessageReplyMarkup", { chat_id: chatId, message_id: messageId, reply_markup: { inline_keyboard: keyboard } });
+    }
+    if (ok && this.sent.has(id)) this.sent.set(id, { html, keyboard });
+    return ok;
+  }
+
+  private async edit(method: string, body: Record<string, unknown>): Promise<boolean> {
+    const credentials = this.credentials();
+    if (!credentials) return false;
+    try {
+      const response = await this.request(credentials.token, method, body);
+      if (response.ok) return true;
+      const description = String((response.body as { description?: string } | null)?.description ?? "");
+      if (response.status === 400 && /message is not modified/i.test(description)) return true;
+      this.log(`telegram: ${method} failed: ${this.describeHttpError(response.status, response.body)}`);
+      return false;
+    } catch (error) {
+      this.log(`telegram: ${method} failed: ${this.errorText(error, credentials.token)}`);
+      return false;
     }
   }
 }

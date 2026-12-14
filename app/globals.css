@@ -404,7 +404,7 @@ a.outline-button { text-decoration: none; }
 .al-active-target a, .al-target a, .al-rule-name a { color: var(--accent); text-decoration: none; }
 .al-active-meta { color: var(--muted); display: flex; flex-wrap: wrap; font-size: 11px; gap: 4px 16px; margin-top: 6px; }
 .al-active-meta small { color: var(--muted-2); font-size: 11px; }
-.al-active-actions { align-items: center; display: flex; flex: 0 0 auto; gap: 8px; }
+.al-active-actions { align-items: center; display: flex; flex: 0 0 auto; flex-wrap: wrap; gap: 8px; }
 .al-mutes { border-top: 1px solid #f0f1f3; margin-top: 16px; padding-top: 12px; }
 .al-mutes h3 { color: var(--muted); font-size: 11px; margin: 0 0 6px; }
 .al-mute { align-items: center; display: flex; flex-wrap: wrap; font-size: 12px; gap: 4px 12px; padding: 4px 0; }
@@ -440,6 +440,17 @@ a.outline-button { text-decoration: none; }
 .al-history-row .al-chip { justify-self: start; }
 .al-test { display: grid; gap: 8px; justify-items: end; }
 .al-test .detail-error, .al-test .restart-message { margin-top: 0; max-width: 420px; }
+.al-test-form { background: #fff; border: 1px solid #e6e8ed; border-radius: var(--radius); display: grid; gap: 10px; padding: 12px; text-align: left; width: min(300px, 100%); }
+.al-test-form .al-field select { width: 100%; }
+.al-test-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.al-acked { background: #eaf4fb; color: #3f7fb0; }
+.al-test-badge { background: transparent; border: 1px solid #c9cdd3; border-radius: 4px; color: var(--muted); display: inline-block; font-size: 10px; font-weight: 600; margin-right: 6px; padding: 0 4px; vertical-align: 1px; }
+.al-ack { display: inline-grid; gap: 4px; }
+.al-ack-error { color: #c4473d; font-size: 11px; max-width: 220px; }
+.al-check { align-items: center; align-self: flex-end; color: var(--muted); display: inline-flex; font-size: 11px; gap: 6px; height: 34px; white-space: nowrap; }
+.al-h-main .al-sev, .al-h-main .ai-badge, .al-h-main .al-test-badge { display: inline-block; margin-top: 0; }
+.al-h-main .al-h-ack { margin-top: 6px; }
+.al-h-main .al-h-ack .al-chip { display: inline-block; margin-top: 0; }
 
 .ai-badge { background: #eef0f3; border-radius: 4px; color: var(--accent); display: inline-block; font-size: 10px; font-weight: 700; letter-spacing: .04em; margin-right: 6px; padding: 1px 5px; vertical-align: 1px; }
 .st-grid { align-items: start; display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
@@ -476,7 +487,7 @@ a.outline-button { text-decoration: none; }
   .al-history-row .al-chip { grid-column: 2; grid-row: 1; }
   .al-history-row > span[data-label] { color: var(--muted); grid-column: 1 / -1; }
   .al-history-row > span[data-label]::before { color: var(--muted-2); content: attr(data-label) ": "; }
-  .al-filters { width: 100%; }.al-filters .al-field { flex: 1; }
+  .al-filters { flex-wrap: wrap; width: 100%; }.al-filters .al-field { flex: 1; }
   .al-test { justify-items: start; }
   .st-row { grid-template-columns: minmax(0, 1fr); gap: 4px; }
 }

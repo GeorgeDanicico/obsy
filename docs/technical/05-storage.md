@@ -25,7 +25,7 @@ The collector and the alert engine catch this, continue in memory, and retry eve
 
 The schema is versioned with SQLite `PRAGMA user_version`.
 `MIGRATIONS` in `schema.ts` is an append-only list: entry `i` migrates from version `i` to `i + 1`.
-Today there is one migration (version 0 → 1).
+There are two migrations: version 0 → 1 creates the tables, and version 1 → 2 adds the acknowledgement, test alert and Telegram link columns and table (section 2.3). A database that is started by this code ends at `user_version = 2`. Migrations run in one start-up step, so back up `obsy.db` before you upgrade if the history matters to you.
 
 ```mermaid
 erDiagram
@@ -78,6 +78,10 @@ erDiagram
         TEXT source "engine or ai (default empty)"
         INTEGER started_at
         INTEGER resolved_at
+        INTEGER acked_at "v2, null = not acknowledged"
+        TEXT acked_by "v2, Telegram name or Tailscale login"
+        TEXT ack_source "v2, telegram | web"
+        INTEGER test "v2, 0/1: test alert"
     }
     alert_state {
         TEXT rule_id PK
@@ -86,6 +90,13 @@ erDiagram
         INTEGER since
         REAL value
         INTEGER last_notified_at
+        INTEGER acked_at "v2, ack of the firing incident"
+    }
+    telegram_messages {
+        TEXT chat_id PK
+        INTEGER message_id PK
+        TEXT event_id PK "v2"
+        INTEGER sent_at
     }
     host_hourly {
         INTEGER bucket PK "start of hour"
@@ -119,6 +130,7 @@ erDiagram
     service_metrics ||..|| service_metrics_hourly : "rolled up into"
     check_results ||..|| check_hourly : "rolled up into"
     alert_state ||..o| alert_events : "a firing state has one open event"
+    alert_events ||..o{ telegram_messages : "linked by event_id (a message can hold several events)"
 ```
 
 There are no foreign keys between tables. Service ids and container names come from `services.json`, which can change at any time.
@@ -132,6 +144,7 @@ There are no foreign keys between tables. Service ids and container names come f
 | `check_results` | `ts`; `(service_id, check_id, ts)` |
 | `service_metrics` | `ts`; `(service_id, ts)` |
 | `alert_events` | `started_at`; `target` |
+| `telegram_messages` | Primary key `(chat_id, message_id, event_id)` `WITHOUT ROWID`; `event_id` (v2) |
 | `*_hourly` | Primary key `(bucket, keys…)` `WITHOUT ROWID`; plus `(key, bucket)` for container, service and check |
 
 ### 2.2 Hourly tables
@@ -141,6 +154,24 @@ For each column `c` they have four columns: `c_avg`, `c_min`, `c_max`, `c_n` (th
 `n` is the number of raw rows in the hour.
 The column `restarts` of containers uses `max` only.
 
+### 2.3 Version 2: acknowledgements, test alerts, Telegram links
+
+Migration 1 → 2 (`MIGRATIONS[1]` in `schema.ts`) changes the alert tables only:
+
+| Table | Column | Meaning |
+| --- | --- | --- |
+| `alert_events` | `acked_at` | When the event was acknowledged. `NULL` = not acknowledged. |
+| `alert_events` | `acked_by` | Who acknowledged it: for Telegram, `@username`, else the first name, else the numeric user id, else `someone`; for the web, the Tailscale login of the user (`web` when there is none). |
+| `alert_events` | `ack_source` | `telegram` or `web`. |
+| `alert_events` | `test` | `1` for a test alert (`id` starts with `test-`), else `0`. Test rows never affect real alert state. |
+| `alert_state` | `acked_at` | The acknowledgement of the current firing incident. It is kept on a plain upsert, so a restart does not forget it. |
+| `telegram_messages` | `(chat_id, message_id, event_id)` | Which Telegram message shows which event. One message can show several events (batches, "Ack all"). Used to edit the message after an ack and to reply under it when the alert resolves. |
+
+The first ack wins: `ackAlertEvent` writes only while `acked_at IS NULL`, so a second ack keeps the first `acked_by` and `acked_at`.
+Rows in `telegram_messages` are removed with the alert events (365 days, section 3).
+
+Test rows in `alert_events` come from `POST /api/alerts/test`. The AI rate limit ignores them (`test: false` in the query).
+
 ## 3. Retention and roll-up
 
 `RETENTION` in `schema.ts`:
@@ -149,7 +180,7 @@ The column `restarts` of containers uses `max` only.
 | --- | --- |
 | Raw rows (1-minute samples, check results, service metrics) | 7 days |
 | Hourly rows | 90 days |
-| Alert events | 365 days |
+| Alert events, with their Telegram message links (`telegram_messages`) | 365 days |
 
 `runMaintenance(now)` runs one time at start and then every hour. It does the roll-ups and the deletes in one transaction. After the commit, it runs `PRAGMA optimize`:
 
@@ -159,7 +190,7 @@ flowchart TB
     R1 --> R2["INSERT OR REPLACE INTO check_hourly<br/>COUNT, SUM(ok), AVG(latency), MAX(latency)"]
     R2 --> D1["DELETE raw rows WHERE ts less than cutoff"]
     D1 --> D2["DELETE hourly rows WHERE bucket less than now − 90 days"]
-    D2 --> D3["DELETE alert_events WHERE started_at less than now − 365 days"]
+    D2 --> D3["DELETE alert_events WHERE started_at less than now − 365 days;<br/>DELETE telegram_messages WHERE sent_at less than the same cutoff"]
     D3 --> CM["COMMIT"]
     CM --> O["PRAGMA optimize (best effort, outside the transaction)"]
 ```
@@ -209,14 +240,20 @@ flowchart LR
 
 | Function | Use |
 | --- | --- |
-| `upsertAlertState(row)` | Save a PENDING or FIRING state |
+| `upsertAlertState(row)` | Save a PENDING or FIRING state (with `ackedAt` when given) |
 | `getAlertStates()` | Load all states at engine start |
 | `deleteAlertState(rule, target)` | State back to OK |
-| `insertAlertEvent(event)` | New event when an alert fires (or an AI event) |
+| `insertAlertEvent(event)` | New event when an alert fires (or an AI or test event) |
 | `resolveAlertEvent(id, at)` | Set `state = resolved`, `resolved_at` |
-| `listAlertEvents({ limit, serviceId, state, source })` | Incidents for the UI and the API |
+| `getAlertEvent(id)` | One event, or `null` |
+| `ackAlertEvent(id, { at, by, source })` | First ack only (`acked_at IS NULL`). Returns the event and `changed`; also sets `alert_state.acked_at` for the same firing incident (never for test events) |
+| `linkTelegramMessage({ chatId, messageId, eventIds, sentAt })` | Records which events a Telegram message shows (`INSERT OR IGNORE`) |
+| `telegramMessagesForEvent(eventId)` | The Telegram messages that show an event (to edit them after an ack) |
+| `eventsForTelegramMessage(chatId, messageId)` | The events a message shows (the "Ack" button of a tap) |
+| `listAlertEvents({ limit, serviceId, state, source, test })` | Incidents for the UI and the API. `test: false` hides test rows, `test: true` shows only them. |
 
 `alert_state` makes the engine survive a restart: no duplicate "firing" message and no lost alert.
+An acknowledged firing alert keeps its ack across a restart, so it still gets no reminders.
 
 ## 7. Diagnostics
 

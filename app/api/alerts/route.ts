@@ -13,6 +13,7 @@ export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
 const EVENT_LIMIT = 50;
+const firstLine = (message: string) => message.split("\n", 1)[0].trim();
 
 export async function GET(request: Request) {
   const access = checkReadAccess(request);
@@ -21,6 +22,9 @@ export async function GET(request: Request) {
   const service = params.get("service") || undefined;
   const state = params.get("state") || undefined;
   if (state !== undefined && state !== "firing" && state !== "resolved") return json({ error: 'state must be "firing" or "resolved"' }, 400);
+
+  const testParam = params.get("test") ?? "include";
+  if (testParam !== "include" && testParam !== "exclude" && testParam !== "only") return json({ error: 'test must be "include", "exclude" or "only"' }, 400);
 
   const engine = getAlertEngine();
   const config = await getAlertsConfig();
@@ -32,8 +36,8 @@ export async function GET(request: Request) {
   let eventsError: string | null = null;
   try {
     events = getStore(path.join(configDir(), "obsy.db"))
-      .listAlertEvents({ limit: EVENT_LIMIT, ...(service ? { serviceId: service } : {}), ...(state ? { state } : {}) })
-      .map((event) => ({ ...event, ruleName: names.get(event.ruleId) ?? event.ruleId, targetLabel: labels.get(event.target) ?? (event.source === "ai" ? ((servicesConfig?.services ?? []).find((s) => s.id === event.target.split(":")[0])?.name ?? "Host") : event.target) }));
+      .listAlertEvents({ limit: EVENT_LIMIT, ...(service ? { serviceId: service } : {}), ...(state ? { state } : {}), ...(testParam === "exclude" ? { test: false } : testParam === "only" ? { test: true } : {}) })
+      .map((event) => ({ ...event, ruleName: names.get(event.ruleId) ?? (event.ruleId === "ai" || event.test ? firstLine(event.message) || event.ruleId : event.ruleId), targetLabel: labels.get(event.target) ?? (event.source === "ai" ? ((servicesConfig?.services ?? []).find((s) => s.id === event.target.split(":")[0])?.name ?? "Host") : event.target) }));
   } catch (error) {
     eventsError = error instanceof Error ? error.message : "History is unavailable";
   }

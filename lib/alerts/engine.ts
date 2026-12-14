@@ -6,17 +6,18 @@
 // Pure apart from its injected dependencies (clock, store, queue). Evaluation is synchronous and does no
 // DB reads: states are loaded once (when the store opens) and only transitions are written.
 
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 
 import type { ServicesConfig } from "../config/types";
 import { tryParseDuration } from "../config/types";
 import type { CycleEvent } from "../collector/snapshot";
-import type { Store } from "../store/types";
+import type { AckSource, AlertEvent, Store } from "../store/types";
 import { resolveAlertsConfig, type AlertsConfig, type ResolvedAlertsConfig } from "./config";
+import { splitAiMessage } from "./integrations";
 import { metricDefinition, observeCycle, readMetric, RestartHistory, servicesDownByContainer, type MetricId, type MetricInput, type Reading } from "./metrics";
 import type { NotificationQueue, DeliveryResult } from "./queue";
 import { expandRules, HOST_TARGET, instanceKey, isMuted, type ExpandedRule, type RuleInstance } from "./rules";
-import type { AlertNotification, Comparison, InstanceState, NotificationKind, Severity } from "./types";
+import { SEVERITIES, type AlertNotification, type Comparison, type InstanceState, type NotificationKind, type Severity } from "./types";
 
 /** Consecutive false evaluations that resolve a firing alert. */
 export const RESOLVE_AFTER_FALSE = 2;
@@ -29,8 +30,55 @@ export const STORE_RETRY_MS = 5 * 60_000;
  */
 export const MAX_PENDING_GAP_MS = 2 * 60_000;
 export const EVENT_SOURCE = "engine";
+/** `alert_events.source` of test alerts (AI-style test alerts use "ai", like real AI events). */
+export const TEST_EVENT_SOURCE = "test";
+/** Prefix of test alert ids: `test-<12 hex>` (17 characters, well inside Telegram's 64-byte callback_data). */
+export const TEST_EVENT_PREFIX = "test-";
+const AI_RULE_ID = "ai";
+const AI_SOURCE = "ai";
 
-export type AlertStore = Pick<Store, "upsertAlertState" | "getAlertStates" | "deleteAlertState" | "insertAlertEvent" | "resolveAlertEvent">;
+export type AlertStore = Pick<
+  Store,
+  "upsertAlertState" | "getAlertStates" | "deleteAlertState" | "insertAlertEvent" | "resolveAlertEvent" | "getAlertEvent" | "ackAlertEvent"
+>;
+
+export type AckResult = { ok: true; event: AlertEvent; changed: boolean } | { ok: false; error: "not-found" | "store-unavailable" };
+
+export type TestAlertRequest = {
+  /** Default "firing". "resolved" needs `eventId`. */
+  kind?: "firing" | "resolved";
+  /** Build the test from this rule's real instance (name, target label, metric, unit, threshold). */
+  ruleId?: string;
+  /** With `ruleId`: the instance's target (default: the rule's first instance). With `source: "ai"`: "host" or a service id. */
+  target?: string;
+  /** Overrides the rule's (or the default) severity. */
+  severity?: Severity;
+  /** An AI-style test event (rule "ai", 🤖 in Telegram). */
+  source?: "ai";
+  /** For kind "resolved": the id of an unresolved test event. */
+  eventId?: string;
+};
+
+export type TestAlertError =
+  | "invalid-request"
+  | "rules-not-loaded"
+  | "unknown-rule"
+  | "unknown-target"
+  | "store-unavailable"
+  | "event-not-found"
+  | "not-a-test-event"
+  | "already-resolved";
+
+export type TestAlertResult =
+  | {
+      ok: true;
+      kind: "firing" | "resolved";
+      eventId: string;
+      /** False when obsy.db was not available: the notification went out but there is no history row. */
+      stored: boolean;
+      results: DeliveryResult[];
+    }
+  | { ok: false; error: TestAlertError; message: string };
 
 export type AlertEngineDeps = {
   queue: NotificationQueue;
@@ -53,6 +101,10 @@ type Tracked = {
   eventId: string | null;
   /** When the condition was last evaluated (in memory only; null for a state loaded from the store). */
   seenAt: number | null;
+  /** When the firing incident was acknowledged (stops reminders); stored in `alert_state.acked_at`. */
+  ackedAt: number | null;
+  /** Who acknowledged it (memory only: from the ack call, or the event row when loaded). */
+  ackedBy: string | null;
 };
 
 export type ActiveAlert = {
@@ -73,6 +125,8 @@ export type ActiveAlert = {
   eventId: string | null;
   muted: boolean;
   link: string;
+  ackedAt: number | null;
+  ackedBy: string | null;
 };
 
 export type InstanceView = {
@@ -140,6 +194,7 @@ export function createAlertEngine(deps: AlertEngineDeps) {
   const tracked = new Map<string, Tracked>();
   const lastValues = new Map<string, number | null>();
   const restarts = new RestartHistory();
+  const ackListeners = new Set<(event: AlertEvent) => void>();
 
   let store: AlertStore | null = null;
   let storeError: string | null = null;
@@ -171,7 +226,7 @@ export function createAlertEngine(deps: AlertEngineDeps) {
   }
 
   const persist = (t: Tracked) =>
-    write((db) => db.upsertAlertState({ ruleId: t.ruleId, target: t.target, state: t.state, since: t.since, value: t.value, lastNotifiedAt: t.lastNotifiedAt }));
+    write((db) => db.upsertAlertState({ ruleId: t.ruleId, target: t.target, state: t.state, since: t.since, value: t.value, lastNotifiedAt: t.lastNotifiedAt, ackedAt: t.ackedAt }));
 
   /** Opens the store once (retrying every 5 minutes) and loads the saved states it has. */
   function ensureStore() {
@@ -198,6 +253,16 @@ export function createAlertEngine(deps: AlertEngineDeps) {
         write((db) => db.deleteAlertState(row.ruleId, row.target));
         continue;
       }
+      const eventId = row.state === "firing" ? eventIdFor(row.ruleId, row.target, row.since) : null;
+      const ackedAt = row.state === "firing" ? row.ackedAt : null;
+      let ackedBy: string | null = null;
+      if (ackedAt !== null && eventId !== null) {
+        try {
+          ackedBy = opened.getAlertEvent(eventId)?.ackedBy ?? null;
+        } catch {
+          // Only the name is missing; the ack itself still stops reminders.
+        }
+      }
       tracked.set(key, {
         ruleId: row.ruleId,
         target: row.target,
@@ -206,8 +271,10 @@ export function createAlertEngine(deps: AlertEngineDeps) {
         value: row.value,
         lastNotifiedAt: row.lastNotifiedAt,
         falseCount: 0,
-        eventId: row.state === "firing" ? eventIdFor(row.ruleId, row.target, row.since) : null,
+        eventId,
         seenAt: null,
+        ackedAt,
+        ackedBy,
       });
     }
     // States that changed while the store was closed.
@@ -306,7 +373,7 @@ export function createAlertEngine(deps: AlertEngineDeps) {
 
     if (!t) {
       if (!condition) return;
-      t = { ruleId: instance.ruleId, target: instance.target, state: "pending", since: at, value: reading.value, lastNotifiedAt: null, falseCount: 0, eventId: null, seenAt: at };
+      t = { ruleId: instance.ruleId, target: instance.target, state: "pending", since: at, value: reading.value, lastNotifiedAt: null, falseCount: 0, eventId: null, seenAt: at, ackedAt: null, ackedBy: null };
       tracked.set(instance.key, t);
       if (instance.forMs - FOR_SLACK_MS > 0) {
         persist(t);
@@ -338,15 +405,16 @@ export function createAlertEngine(deps: AlertEngineDeps) {
     if (t.lastNotifiedAt !== null && t.lastNotifiedAt > at) t.lastNotifiedAt = at;
     if (condition) {
       t.falseCount = 0;
-      // Fired while muted and still firing now that the mute is over: announce it (once).
-      if (t.lastNotifiedAt === null && !muted()) {
+      // Fired while muted and still firing now that the mute is over: announce it (once), unless already acknowledged.
+      if (t.lastNotifiedAt === null && t.ackedAt === null && !muted()) {
         queue.push(notification("firing", instance, t, at));
         t.lastNotifiedAt = at;
         persist(t);
         return;
       }
       const repeatMs = config.channels.telegram.repeat === null ? undefined : tryParseDuration(config.channels.telegram.repeat);
-      if (instance.severity === "critical" && repeatMs !== undefined && at - (t.lastNotifiedAt ?? t.since) >= repeatMs && !muted()) {
+      // An acknowledged alert gets no reminders (it still resolves, with its resolved message).
+      if (instance.severity === "critical" && t.ackedAt === null && repeatMs !== undefined && at - (t.lastNotifiedAt ?? t.since) >= repeatMs && !muted()) {
         queue.push(notification("reminder", instance, t, at));
         t.lastNotifiedAt = at;
         persist(t);
@@ -355,6 +423,206 @@ export function createAlertEngine(deps: AlertEngineDeps) {
     }
     t.falseCount += 1;
     if (t.falseCount >= RESOLVE_AFTER_FALSE) resolve(instance.key, t, at, { instance, muted: muted(), notifyResolved: config.channels.telegram.notifyResolved });
+  }
+
+  // ---- test alerts ----
+
+  const testError = (error: TestAlertError, message: string): TestAlertResult => ({ ok: false, error, message });
+
+  /** A value just past the threshold in the rule's direction (0/1 metrics: the failing value). */
+  function pastThreshold(instance: RuleInstance): number {
+    const metric = metricDefinition(instance.metric);
+    const { threshold, comparison } = instance;
+    if (metric.boolean) return comparison === "above" ? (metric.max ?? 1) : 0;
+    const integral = Number.isInteger(threshold);
+    const raw = Math.max(1, Math.abs(threshold) * 0.05);
+    const delta = integral ? Math.round(raw) : Math.round(raw * 10) / 10;
+    if (comparison === "above") {
+      const value = threshold + delta;
+      return metric.max !== undefined && value > metric.max && threshold < metric.max ? metric.max : value;
+    }
+    const value = threshold - delta;
+    return value < 0 && threshold > 0 ? 0 : value;
+  }
+
+  function storeTestEvent(event: Parameters<AlertStore["insertAlertEvent"]>[0]): boolean {
+    ensureStore();
+    if (!store) return false;
+    try {
+      store.insertAlertEvent(event);
+      return true;
+    } catch (error) {
+      log(`test alert could not be saved: ${messageOf(error)}`);
+      return false;
+    }
+  }
+
+  async function fireTest(request: TestAlertRequest): Promise<TestAlertResult> {
+    const at = now();
+    const eventId = `${TEST_EVENT_PREFIX}${randomBytes(6).toString("hex")}`;
+    let n: AlertNotification;
+    let rowMessage: string;
+    let rowSource = TEST_EVENT_SOURCE;
+
+    if (request.source === AI_SOURCE) {
+      if (request.ruleId !== undefined) return testError("invalid-request", 'ruleId cannot be combined with source "ai"');
+      let serviceId: string | undefined;
+      let serviceName: string | undefined;
+      if (request.target !== undefined && request.target !== HOST_TARGET) {
+        if (!expansion) return testError("rules-not-loaded", "The alert rules are not loaded yet (the first collector cycle has not run)");
+        const service = expansion.services.services.find((s) => s.id === request.target);
+        if (!service) return testError("unknown-target", `Unknown target "${request.target}": use "host" or a service id`);
+        serviceId = service.id;
+        serviceName = service.name;
+      }
+      const title = "Test AI event";
+      const body = "This is a test AI event from Obsy";
+      rowMessage = `${title}\n${body}`;
+      rowSource = AI_SOURCE;
+      n = {
+        kind: "firing",
+        test: true,
+        severity: request.severity ?? "warning",
+        ruleId: AI_RULE_ID,
+        ruleName: title,
+        target: serviceId ?? HOST_TARGET,
+        targetLabel: serviceName ?? "Host",
+        ...(serviceId !== undefined ? { serviceId, serviceName } : {}),
+        metric: "ai",
+        value: null,
+        threshold: 0,
+        comparison: "above",
+        unit: "",
+        message: body,
+        startedAt: at,
+        at,
+        durationMs: 0,
+        eventId,
+        source: "ai",
+        link: serviceId ? `/services/${serviceId}` : "/host",
+      };
+    } else if (request.ruleId !== undefined) {
+      if (!expansion) return testError("rules-not-loaded", "The alert rules are not loaded yet (the first collector cycle has not run)");
+      const rule = expansion.rules.find((r) => r.id === request.ruleId);
+      if (!rule) return testError("unknown-rule", `Unknown rule "${request.ruleId}"`);
+      const instance = request.target === undefined ? rule.instances[0] : rule.instances.find((i) => i.target === request.target);
+      if (!instance) {
+        return testError("unknown-target", request.target === undefined ? `Rule "${rule.id}" has no targets` : `Rule "${rule.id}" has no target "${request.target}"`);
+      }
+      const value = pastThreshold(instance);
+      const fake: Tracked = { ruleId: instance.ruleId, target: instance.target, state: "firing", since: at, value, lastNotifiedAt: null, falseCount: 0, eventId, seenAt: null, ackedAt: null, ackedBy: null };
+      n = { ...notification("firing", instance, fake, at), test: true, severity: request.severity ?? instance.severity };
+      rowMessage = n.message;
+    } else {
+      if (request.target !== undefined) return testError("invalid-request", "target needs a ruleId (or source \"ai\")");
+      const hostname = expansion?.hostname ?? "obsy";
+      const message = "This is a test notification from Obsy";
+      rowMessage = message;
+      n = {
+        kind: "firing",
+        test: true,
+        severity: request.severity ?? "critical",
+        ruleId: "test",
+        ruleName: "Test notification",
+        target: HOST_TARGET,
+        targetLabel: `Host (${hostname})`,
+        metric: "host.memory.percent",
+        value: 93.4,
+        threshold: 90,
+        comparison: "above",
+        unit: "%",
+        message,
+        startedAt: at,
+        at,
+        durationMs: 0,
+        eventId,
+        link: "/alerts",
+      };
+    }
+
+    const stored = storeTestEvent({
+      id: eventId,
+      ruleId: n.ruleId,
+      target: n.target,
+      severity: n.severity,
+      state: "firing",
+      value: n.value,
+      threshold: n.source === AI_SOURCE ? null : n.threshold,
+      message: rowMessage,
+      source: rowSource,
+      startedAt: at,
+      resolvedAt: null,
+      test: true,
+    });
+    const results = await queue.deliverNow([n]);
+    return { ok: true, kind: "firing", eventId, stored, results };
+  }
+
+  async function resolveTest(request: TestAlertRequest): Promise<TestAlertResult> {
+    if (!request.eventId) return testError("invalid-request", "Resolving a test alert needs its eventId");
+    ensureStore();
+    if (!store) return testError("store-unavailable", "obsy.db is not available");
+    let event: AlertEvent | null;
+    try {
+      event = store.getAlertEvent(request.eventId);
+    } catch (error) {
+      return testError("store-unavailable", `obsy.db is not available: ${messageOf(error)}`);
+    }
+    if (!event) return testError("event-not-found", `No alert event "${request.eventId}"`);
+    if (!event.test) return testError("not-a-test-event", `"${request.eventId}" is a real alert, not a test alert`);
+    if (event.state === "resolved" || event.resolvedAt !== null) return testError("already-resolved", `Test alert "${request.eventId}" is already resolved`);
+    const at = now();
+    try {
+      store.resolveAlertEvent(event.id, at);
+    } catch (error) {
+      return testError("store-unavailable", `obsy.db is not available: ${messageOf(error)}`);
+    }
+    const results = await queue.deliverNow([resolvedTestNotification(event, at)]);
+    return { ok: true, kind: "resolved", eventId: event.id, stored: true, results };
+  }
+
+  /** The resolved message of a stored test event, labelled from the current rules when it was rule-based. */
+  function resolvedTestNotification(event: AlertEvent, at: number): AlertNotification {
+    const severity = (SEVERITIES as readonly string[]).includes(event.severity) ? (event.severity as Severity) : "warning";
+    const base = { kind: "resolved" as const, test: true, severity, ruleId: event.ruleId, target: event.target, startedAt: event.startedAt, at, durationMs: Math.max(0, at - event.startedAt), eventId: event.id };
+    const serviceIdOf = (target: string) => (target === HOST_TARGET ? undefined : target.split(":")[0]);
+    if (event.source === AI_SOURCE) {
+      const { title } = splitAiMessage(event.message);
+      const serviceId = serviceIdOf(event.target);
+      const serviceName = serviceId ? expansion?.services.services.find((s) => s.id === serviceId)?.name : undefined;
+      return {
+        ...base,
+        ruleName: title,
+        targetLabel: serviceName ?? (serviceId ? serviceId : "Host"),
+        ...(serviceId !== undefined ? { serviceId, serviceName: serviceName ?? serviceId } : {}),
+        metric: "ai",
+        value: null,
+        threshold: 0,
+        comparison: "above",
+        unit: "",
+        message: `Resolved: ${title}`,
+        source: "ai",
+        link: serviceId ? `/services/${serviceId}` : "/host",
+      };
+    }
+    const instance = expansion?.byKey.get(instanceKey(event.ruleId, event.target));
+    if (instance) {
+      const fake: Tracked = { ruleId: event.ruleId, target: event.target, state: "firing", since: event.startedAt, value: event.value, lastNotifiedAt: null, falseCount: 0, eventId: event.id, seenAt: null, ackedAt: null, ackedBy: null };
+      return { ...notification("resolved", instance, fake, at), test: true, severity };
+    }
+    const synthetic = event.ruleId === "test";
+    return {
+      ...base,
+      ruleName: synthetic ? "Test notification" : event.ruleId,
+      targetLabel: event.target === HOST_TARGET ? `Host (${expansion?.hostname ?? "obsy"})` : event.target,
+      metric: synthetic ? "host.memory.percent" : "",
+      value: event.value,
+      threshold: event.threshold ?? 0,
+      comparison: "above",
+      unit: synthetic ? "%" : "",
+      message: synthetic ? "Resolved: test notification from Obsy" : `Resolved: ${event.ruleId} · ${event.target}`,
+      link: synthetic ? "/alerts" : event.target === HOST_TARGET ? "/host" : `/services/${serviceIdOf(event.target)}`,
+    };
   }
 
   // ---- public ----
@@ -429,6 +697,8 @@ export function createAlertEngine(deps: AlertEngineDeps) {
           eventId: t.eventId,
           muted: instance && expansion ? isMuted(instance, expansion.resolved.mutes, expansion.services, at, t.since) : false,
           link: instance?.link ?? (t.target === HOST_TARGET ? "/host" : `/services/${t.target.split(":")[0]}`),
+          ackedAt: t.ackedAt,
+          ackedBy: t.ackedBy,
         });
       }
       return out.sort((a, b) => (a.state === b.state ? b.startedAt - a.startedAt : a.state === "firing" ? -1 : 1));
@@ -490,33 +760,72 @@ export function createAlertEngine(deps: AlertEngineDeps) {
       };
     },
 
-    /** Sends a test notification of the given kind to every notifier right away (one attempt each). */
-    test(kind: NotificationKind = "firing"): Promise<DeliveryResult[]> {
-      const at = now();
-      const since = at - 4 * 60_000;
-      const hostname = expansion?.hostname ?? "obsy";
-      return queue.deliverNow([
-        {
-          kind,
-          test: true,
-          severity: "critical",
-          ruleId: "test",
-          ruleName: "Test notification",
-          target: HOST_TARGET,
-          targetLabel: `Host (${hostname})`,
-          metric: "host.memory.percent",
-          value: 93.4,
-          threshold: 90,
-          comparison: "above",
-          unit: "%",
-          message: kind === "resolved" ? "Resolved: test notification from Obsy" : "This is a test notification from Obsy",
-          startedAt: since,
-          at,
-          durationMs: at - since,
-          eventId: "test",
-          link: "/alerts",
-        },
-      ]);
+    /**
+     * Acknowledges an alert event (from Telegram or the web UI). The first ack wins: acking again returns
+     * `changed: false` and keeps the original who/when. Resolved events (and test events) may be acked too, for
+     * the record; only an unknown id or an unavailable store are errors. When the event is the current incident
+     * of a firing alert, that alert gets no more reminders; it still resolves and sends its resolved message.
+     * `onAck` listeners are called after a changed ack.
+     */
+    ack(eventId: string, ack: { by: string; source: AckSource }): AckResult {
+      ensureStore();
+      if (!store) return { ok: false, error: "store-unavailable" };
+      let result: ReturnType<AlertStore["ackAlertEvent"]>;
+      try {
+        result = store.ackAlertEvent(eventId, { at: now(), by: ack.by, source: ack.source });
+      } catch (error) {
+        log(`alert ack failed: ${messageOf(error)}`);
+        return { ok: false, error: "store-unavailable" };
+      }
+      if (!result) return { ok: false, error: "not-found" };
+      const { event, changed } = result;
+      if (event.ackedAt !== null) {
+        for (const t of tracked.values()) {
+          if (t.state !== "firing" || t.eventId !== eventId || t.ackedAt !== null) continue;
+          t.ackedAt = event.ackedAt;
+          t.ackedBy = event.ackedBy;
+          persist(t);
+        }
+      }
+      if (changed) {
+        for (const listener of [...ackListeners]) {
+          try {
+            listener(event);
+          } catch (error) {
+            log(`alert ack listener failed: ${messageOf(error)}`);
+          }
+        }
+      }
+      return { ok: true, event, changed };
+    },
+
+    /** Calls `listener` after every changed ack, whatever its source (see `event.ackSource`). Returns an unsubscribe function. */
+    onAck(listener: (event: AlertEvent) => void): () => void {
+      ackListeners.add(listener);
+      return () => {
+        ackListeners.delete(listener);
+      };
+    },
+
+    /**
+     * Sends a test alert to every notifier right away (one attempt each) and records it in the history as a test
+     * event (`test: true`, id `test-…`). Test events never touch the engine's tracked state or `alert_state`.
+     *
+     * - firing (default): from a real rule instance when `ruleId` is given (`target` defaults to its first instance),
+     *   else a synthetic host-memory alert; `source: "ai"` sends an AI-style event instead. `severity` overrides.
+     *   When obsy.db is unavailable it is still delivered (`stored: false`).
+     * - resolved: resolves the unresolved test event `eventId` and sends its resolved message.
+     *
+     * Never throws for bad input: returns `{ ok: false, error, message }`. `fresh` (as in `ruleInstances`) makes
+     * rule edits count before the next collector cycle.
+     */
+    async test(request: TestAlertRequest = {}, fresh?: { services: ServicesConfig; alerts: AlertsConfig }): Promise<TestAlertResult> {
+      const kind = request.kind ?? "firing";
+      if (kind !== "firing" && kind !== "resolved") return testError("invalid-request", 'kind must be "firing" or "resolved"');
+      if (request.severity !== undefined && !SEVERITIES.includes(request.severity)) return testError("invalid-request", 'severity must be "info", "warning" or "critical"');
+      if (request.source !== undefined && request.source !== AI_SOURCE) return testError("invalid-request", 'source must be "ai" when given');
+      if (expansion && fresh) expand(fresh.services, fresh.alerts, expansion.hostname);
+      return kind === "resolved" ? resolveTest(request) : fireTest(request);
     },
   };
   return engine;

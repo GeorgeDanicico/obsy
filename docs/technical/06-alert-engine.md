@@ -43,7 +43,8 @@ flowchart TB
 | `edit.ts` | Pure edits of `alerts.json` for the API |
 | `engine.ts` | The state machine, persistence, active alerts, rule views, test sends |
 | `queue.ts` | Grouping window, per-notifier order, retries |
-| `notify/*` | The three notifiers and the Telegram formatting |
+| `notify/*` | The three notifiers and the Telegram formatting (ack buttons included) |
+| `notify/telegram-updates.ts` | The `getUpdates` long poll that receives the ack button taps (section 8.4) |
 | `ai-events.ts` | The `POST /api/alerts/events` handler |
 | `integrations.ts` | What Settings shows about tokens and the webhook (booleans only) |
 | `verify-cache.ts` | Caches the Telegram `getMe` call (at most once per 10 minutes) |
@@ -178,9 +179,10 @@ stateDiagram-v2
 | --- | --- | --- |
 | **OK → PENDING** | `upsertAlertState(pending)` | none |
 | **PENDING → OK** | `deleteAlertState` | none |
-| **fire()** | `insertAlertEvent(firing)`; `upsertAlertState(firing)` | `firing` (unless muted) |
-| **reminder** | `upsertAlertState` (new `last_notified_at`) | `reminder`, critical only, when `repeat` elapsed and not muted |
-| **mute ended while firing** | `upsertAlertState` | `firing` one time (it was never sent) |
+| **fire()** | `insertAlertEvent(firing)`; `upsertAlertState(firing)` | `firing` (unless muted). A new firing is a new, unacknowledged event. |
+| **reminder** | `upsertAlertState` (new `last_notified_at`) | `reminder`, critical only, when `repeat` elapsed, not muted and not acknowledged |
+| **mute ended while firing** | `upsertAlertState` | `firing` one time (it was never sent), unless it was acknowledged while muted |
+| **ack()** (section 5.5) | `ackAlertEvent`; `upsertAlertState` (`acked_at`) for the current incident | none |
 | **resolve()** | `resolveAlertEvent`; `deleteAlertState` | `resolved`, if a `firing` was sent, `notifyResolved` is on, and not muted |
 
 `notifyResolved` and `repeat` are in `channels.telegram`, but the engine reads them before it queues a notification. So they apply to every notifier: log, Telegram and webhook. `TelegramNotifier` does not read them.
@@ -235,6 +237,22 @@ sequenceDiagram
 - If the store was closed for some time, the tracked states in memory are written when it opens. But `alert_events` rows of alerts that fired or resolved while it was closed are lost: the engine does not queue those writes.
 - On open, rows in `alert_state` for keys that are not in memory are also loaded back.
 - Write errors are logged at most once a minute. The engine continues in memory.
+- An acknowledged firing alert keeps its ack across a restart: `alert_state.acked_at` is loaded with the state, and `acked_by` is read from the event row. It still gets no reminders.
+
+### 5.5 Acknowledgements
+
+An acknowledgement (ack) means "someone has seen this". It does not change the state of an alert, and it does not stop a resolve.
+
+| Rule | Detail |
+| --- | --- |
+| Ways to ack | The **✅ Ack** and **✅ Ack all** buttons in Telegram (section 8.2), or the **Acknowledge** button on the Alerts page (`POST /api/alerts/events/:id/ack`). Both call `engine.ack(eventId, { by, source })`. |
+| First ack wins | A second ack returns `changed: false`. The first `ackedBy` and `ackedAt` are kept. |
+| Reminders | An acknowledged firing alert gets no more `reminder` notifications. |
+| Resolve | It still resolves, and sends its `resolved` message when a `firing` was sent and `notifyResolved` is on. |
+| Mute | An ack during a mute means no announcement when the mute ends. |
+| Test and resolved events | They can be acked too, for the record. Only the current incident of a firing alert changes `alert_state`. Test events never do. |
+| New firing | A new firing of the same rule and target gets a new `since`, so a new event id. It is not acked and it gets reminders again. |
+| Listeners | `onAck(listener)` is called after every changed ack, whatever its source. The runtime uses it to edit the Telegram messages after a web ack. |
 
 ## 6. Mutes
 
@@ -308,7 +326,10 @@ Writes one line per notification to the server log, for example `FIRING · criti
 | Rate limit | On HTTP 429 with `retry_after` ≤ 60 s, it waits and tries again. Longer: it throws, and the queue retries. |
 | Quiet hours | Inside the window, non-critical, non-test items are **held** (at most 100). A `resolved` item removes its held `firing` and goes to a "resolved overnight" list. A timer (re-checked at least every 30 min, safe across DST changes) sends one summary at the end of the window. |
 | Errors | The token never appears in an error message. A 4xx answer (except 429) is logged and dropped, with no retry. For a test message, it throws, so the Settings page shows the error. |
-| Status | `configured`, `enabled`, masked chat id (`…4321`), last sent, last error, held count. `verify()` calls `getMe` for the bot name. |
+| Ack buttons | A firing, reminder or test message has one **✅ Ack** row per alert (at most 20 rows; the rest are covered by **✅ Ack all**). **✅ Ack all** shows when there are 2 or more events. The button text is plain text, the `callback_data` holds the event id. |
+| Acked messages | After an ack the message is edited: the acked alert's button goes, and a line "✅ Acknowledged by … at …" is added. This also happens after an ack from the web UI. The message ids are stored in `telegram_messages` (`link`/`forEvent`). |
+| Resolved replies | A `resolved` message replies under the original message when it has no buttons, so the chat shows the relation. |
+| Status | `configured`, `enabled`, masked chat id (`…4321`), last sent, last error, held count, and the `updates` part (section 8.4). `verify()` calls `getMe` for the bot name. |
 
 ### 8.3 `WebhookNotifier`
 
@@ -322,6 +343,24 @@ Writes one line per notification to the server log, for example `FIRING · criti
 | Redaction | Errors and the Settings page show the URL origin only. |
 
 The payload format is in [AI monitoring hooks](../ai-monitoring.md#webhook-payload).
+
+### 8.4 Telegram updates (`telegram-updates.ts`)
+
+Obsy receives the ack button taps itself. It long-polls the Bot API `getUpdates`, so it needs no public URL and no webhook. Only outgoing HTTPS is needed.
+
+| Item | Detail |
+| --- | --- |
+| Poll | `getUpdates` with `timeout` 25 s, `allowed_updates: ["callback_query"]`, request timeout 35 s. The first poll after start uses `timeout` 0 s, so it only collects the backlog. The next poll starts when the answer arrives. Each update is confirmed with the `offset` of the next poll. |
+| Who may tap | Only taps from the chat `TELEGRAM_CHAT_ID`. Optional `TELEGRAM_ALLOWED_USER_IDS` (comma-separated numeric Telegram user ids): unset or blank means anyone in the chat; set with no valid id means nobody. Other taps get the answer "Not allowed" and no ack. |
+| Stale taps | On the first poll after start, a tap on a message older than 10 minutes (`BACKLOG_MAX_AGE_MS`) is not acked. It gets the answer "Expired, tap again". Tap the button of a new message instead. |
+| Ack | The tap calls `engine.ack(eventId, { by, source: "telegram" })`. `by` is `@username` when the user has one, else the first name, else the numeric user id, else `someone`. The button is answered with a short text, and the message is edited as in section 8.2. |
+| 409 Conflict | A webhook is set for the bot, or another process polls the same token. The poller logs it, waits 60 s (`CONFLICT_RETRY_MS`) and tries again. Fix: delete the webhook (Bot API `deleteWebhook`), or stop the other poller, or use a separate bot. |
+| 401 | The token is refused. Polling stops until obsy restarts, and the ack buttons do not work. |
+| 429 | Waits `retry_after` (at most 60 s). |
+| Other errors | Backoff from 1 s, up to 60 s. The error is shown in the `updates` status. |
+| Status | The `updates` part of the Telegram status on the Settings page: running state, last poll, last error. |
+
+Operations steps are in [deployment and operations, section 4.1](11-deployment-and-operations.md#41-telegram-bot-and-the-updates-poller).
 
 ## 9. AI events (`ai-events.ts`)
 
@@ -352,8 +391,29 @@ flowchart TB
 - The target is `host:ai:<key>` or `<serviceId>:ai:<key>` (just `host` or `<serviceId>` without a `dedupeKey`). The stored message is `title` + newline + `message`.
 - Title: 1–120 characters, one line, no control or bidi characters. Message: 1–2000 characters; newline and tab are allowed.
 - AI events never resolve automatically. They do not use `alert_state`.
+- Test events (`test = 1`, section 10) do not count toward the limit of 10 new AI events per hour.
 
-## 10. Test notifications
+## 10. Test alerts
 
-`engine.test(kind)` builds a fake critical "Host RAM 93.4 %" notification with `test: true` and calls `queue.deliverNow()`.
-It returns one result per notifier: `{ notifier, ok, error? }`. Quiet hours do not hold test items.
+`engine.test(request)` (used by `POST /api/alerts/test`) sends a test alert to every notifier at once, with one attempt each (`queue.deliverNow()`, no grouping window).
+It also records the alert in `alert_events` with `test = 1` and an id `test-<12 hex>`.
+It returns `{ kind, eventId, stored, results, telegram }`: one result per notifier (`{ notifier, ok, error? }`).
+
+| Kind | Request | What it sends |
+| --- | --- | --- |
+| Generic firing (default) | `{}` | A critical fake "Host RAM 93.4 %" alert |
+| Rule-based firing | `{ ruleId, target? }` | The real rule's name, target label, metric, unit and threshold. The value is just past the threshold. `target` defaults to the rule's first instance. |
+| AI-style firing | `{ source: "ai", target? }` | An event like `POST /api/alerts/events`, with the 🤖 prefix. `target` is `host` (default) or a service id. |
+| Resolved | `{ kind: "resolved", eventId }` | Resolves an unresolved test event and sends its resolved message |
+
+`severity` (`info`, `warning`, `critical`) overrides the rule's or the default severity for any kind.
+
+Rules:
+
+- A test never changes `alert_state`, never touches the tracked incidents, and never mutes or acks a real alert.
+- Quiet hours do not hold test items.
+- When `obsy.db` is not available, the test is still delivered, with `stored: false` and no history row.
+- Errors: an unknown rule or target, a `resolved` for an event that is not a test, or one that is already resolved, give `400`. An unknown `eventId` gives `404`.
+- `503` (`rules-not-loaded`): while the first rule check has not run yet (within 15 s of start), a rule-based test, and an AI-style test whose `target` is a service id, give `503`. The host AI-style test does not need the rules.
+- `503` (`store-unavailable`): a `kind: "resolved"` test while obsy.db is unavailable.
+- Test rows show in the history with a **Test** badge. They can be hidden with the **Show tests** toggle, or with `test=exclude` on the API.

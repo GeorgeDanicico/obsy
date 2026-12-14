@@ -1,7 +1,20 @@
 import { describe, expect, it } from "vitest";
 
 import type { AlertNotification } from "../types";
-import { escapeHtml, formatBatch, formatDuration, formatQuietSummary } from "./format";
+import {
+  ackCallbackData,
+  ackKeyboard,
+  appendLines,
+  escapeHtml,
+  formatAckLine,
+  formatBatch,
+  formatDuration,
+  formatQuietSummary,
+  MAX_ACK_BUTTONS,
+  parseAckCallback,
+  remainingAckKeyboard,
+  TELEGRAM_LIMIT,
+} from "./format";
 
 const T = Date.parse("2026-11-28T13:28:00.000Z"); // 14:28 in Europe/Berlin
 const base: AlertNotification = {
@@ -107,5 +120,68 @@ describe("long AI-raised text", () => {
     expect(text.length).toBeLessThanOrEqual(4096);
     expect(text).not.toContain("more");
     expect(text.match(/🤖 Disk trend/g)).toHaveLength(3);
+  });
+});
+
+describe("ack buttons", () => {
+  const E1 = "0123456789abcdef0123";
+  const E2 = "abcdefabcdefabcdef01";
+  it("callback data: ack:<id> within 64 bytes, parsed back", () => {
+    expect(ackCallbackData(E1)).toBe(`ack:${E1}`);
+    expect(ackCallbackData("test-0123456789ab")).toBe("ack:test-0123456789ab");
+    expect(ackCallbackData("x".repeat(60))).toBe(`ack:${"x".repeat(60)}`);
+    expect(ackCallbackData("x".repeat(61))).toBeNull();
+    expect(ackCallbackData("é".repeat(31))).toBeNull(); // 62 bytes + 4
+    expect(ackCallbackData("")).toBeNull();
+    expect(parseAckCallback(`ack:${E1}`)).toEqual({ kind: "one", eventId: E1 });
+    expect(parseAckCallback("ackall")).toEqual({ kind: "all" });
+    expect(parseAckCallback("ack:")).toBeNull();
+    expect(parseAckCallback("other")).toBeNull();
+    expect(parseAckCallback(undefined)).toBeNull();
+  });
+
+  it("keyboard: firing and reminder only, deduplicated, Ack all for 2+", () => {
+    expect(ackKeyboard([{ ...base, kind: "resolved" }])).toBeNull();
+    expect(ackKeyboard([base])).toEqual({ keyboard: [[{ text: "✅ Ack Expense Tracker is down", callback_data: "ack:e1" }]], eventIds: ["e1"] });
+    const two = ackKeyboard([base, { ...base, kind: "reminder" }, { ...base, eventId: "e2", source: "ai", ruleName: "Disk trend" }, { ...base, eventId: "e3", kind: "resolved" }])!;
+    expect(two.eventIds).toEqual(["e1", "e2"]);
+    expect(two.keyboard).toEqual([
+      [{ text: "✅ Ack Expense Tracker is down", callback_data: "ack:e1" }],
+      [{ text: "✅ Ack 🤖 Disk trend", callback_data: "ack:e2" }],
+      [{ text: "✅ Ack all", callback_data: "ackall" }],
+    ]);
+  });
+
+  it("remaining keyboard keeps unacked buttons, Ack all only for 2+", () => {
+    const { keyboard } = ackKeyboard([{ ...base, eventId: E1 }, { ...base, eventId: E2 }, { ...base, eventId: "e3" }])!;
+    expect(remainingAckKeyboard(keyboard, [E2, "e3"]).map((r) => r[0].callback_data)).toEqual([`ack:${E2}`, "ack:e3", "ackall"]);
+    expect(remainingAckKeyboard(keyboard, [E2]).map((r) => r[0].callback_data)).toEqual([`ack:${E2}`]);
+    expect(remainingAckKeyboard(keyboard, [])).toEqual([]);
+    // Events beyond the button cap have no row of their own: "Ack all" still covers them.
+    expect(remainingAckKeyboard(keyboard, ["e9", "e10"])).toEqual([[{ text: "✅ Ack all", callback_data: "ackall" }]]);
+  });
+
+  it("caps the per-alert rows, keeps every event id", () => {
+    const many = Array.from({ length: 30 }, (_, i) => ({ ...base, eventId: `e${i}` }));
+    const result = ackKeyboard(many)!;
+    expect(result.keyboard).toHaveLength(MAX_ACK_BUTTONS + 1);
+    expect(result.keyboard.at(-1)![0].callback_data).toBe("ackall");
+    expect(result.eventIds).toHaveLength(30);
+  });
+
+  it("ack line: escaped, clock in the timezone", () => {
+    expect(formatAckLine("@george", T, "Europe/Berlin")).toBe("✅ Acknowledged by @george at 14:28");
+    expect(formatAckLine("<Bob & Co>", T, "UTC", "Host <CPU>")).toBe("✅ Host &lt;CPU&gt; acknowledged by &lt;Bob &amp; Co&gt; at 13:28");
+    expect(formatAckLine("  ", T, "UTC")).toBe("✅ Acknowledged by someone at 13:28");
+  });
+
+  it("appendLines stays within the limit by dropping whole original lines", () => {
+    expect(appendLines("a\nb", [])).toBe("a\nb");
+    expect(appendLines("a\nb", ["c", "d"])).toBe("a\nb\nc\nd");
+    const long = Array.from({ length: 100 }, (_, i) => `<b>line ${i}</b> ${"x".repeat(40)}`).join("\n");
+    const text = appendLines(long, ["✅ Acknowledged by @george at 14:02"]);
+    expect(text.length).toBeLessThanOrEqual(TELEGRAM_LIMIT);
+    expect(text.endsWith("\n…\n✅ Acknowledged by @george at 14:02")).toBe(true);
+    expect(text.split("\n").slice(0, -2).every((line) => /^<b>line \d+<\/b> x+$/.test(line))).toBe(true);
   });
 });

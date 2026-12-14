@@ -49,7 +49,7 @@ describe("POST /api/alerts/events", () => {
     const response = await post(valid);
     expect(response.status).toBe(201);
     const { id } = await response.json();
-    expect(store.listAlertEvents()).toEqual([
+    expect(store.listAlertEvents()).toMatchObject([
       { id, ruleId: "ai", target: "host", severity: "warning", state: "firing", value: null, threshold: null, message: "Disk full in 3 weeks\nDisk grows 2 GB/day.", source: "ai", startedAt: T0, resolvedAt: null },
     ]);
     expect(pushed).toHaveLength(1);
@@ -164,6 +164,16 @@ describe("POST /api/alerts/events", () => {
     expect(limited.headers.get("retry-after")).toBe(String(Math.ceil((T0 + AI_RATE_WINDOW_MS - clock) / 1000)));
     clock = T0 + AI_RATE_WINDOW_MS + 500;
     expect((await post({ ...valid, dedupeKey: "extra" })).status).toBe(201);
+  });
+});
+
+describe("AI test events", () => {
+  it("do not count toward the rate limit or the open-events list", async () => {
+    for (let i = 0; i < AI_RATE_LIMIT; i += 1) {
+      store.insertAlertEvent({ id: `t${i}`, ruleId: "ai", target: "host", severity: "info", state: "firing", value: null, threshold: null, message: "Test", source: "ai", startedAt: T0, resolvedAt: null, test: true });
+    }
+    expect((await post({ ...valid, dedupeKey: "real" })).status).toBe(201);
+    expect((await post({ ...valid, dedupeKey: "real" })).status).toBe(200);
   });
 });
 

@@ -46,6 +46,7 @@ const MATRIX: Record<string, Kind> = {
   "alerts/config PUT": write("alerts-config"),
   "alerts/events GET": read,
   "alerts/events POST": { guard: "ai" },
+  "alerts/events/[id]/ack POST": write("alerts-ack"),
   "alerts/mutes POST": write("alerts-mute"),
   "alerts/mutes DELETE": write("alerts-mute"),
   "alerts/rules POST": write("alerts-rule"),

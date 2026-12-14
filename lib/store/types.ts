@@ -84,7 +84,14 @@ export type AlertStateRow = {
   since: number;
   value: number | null;
   lastNotifiedAt: number | null;
+  /** When the current firing incident was acknowledged (suppresses reminders). */
+  ackedAt: number | null;
 };
+
+/** Input for upsertAlertState; `ackedAt` omitted = keep the stored ack while the same incident continues. */
+export type AlertStateInput = Omit<AlertStateRow, "ackedAt"> & { ackedAt?: number | null };
+
+export type AckSource = "telegram" | "web";
 
 export type AlertEvent = {
   id: string;
@@ -98,7 +105,15 @@ export type AlertEvent = {
   source: string;
   startedAt: number;
   resolvedAt: number | null;
+  ackedAt: number | null;
+  ackedBy: string | null;
+  ackSource: string | null;
+  test: boolean;
 };
+
+/** Input for insertAlertEvent; ack and test fields default to null / false. */
+export type AlertEventInput = Omit<AlertEvent, "ackedAt" | "ackedBy" | "ackSource" | "test"> &
+  Partial<Pick<AlertEvent, "ackedAt" | "ackedBy" | "ackSource" | "test">>;
 
 export type DbStats = {
   path: string;
@@ -111,6 +126,7 @@ export type MaintenanceResult = {
   deletedRaw: number;
   deletedHourly: number;
   deletedAlertEvents: number;
+  deletedTelegramMessages: number;
 };
 
 export type Store = {
@@ -136,12 +152,19 @@ export type Store = {
   /** The newest results of one check since `since`, newest first (at most `limit`). */
   queryRecentCheckOutcomes(q: { serviceId: string; checkId: string; since: number; limit: number }): { ts: number; ok: boolean }[];
 
-  upsertAlertState(s: AlertStateRow): void;
+  upsertAlertState(s: AlertStateInput): void;
   getAlertStates(): AlertStateRow[];
   deleteAlertState(ruleId: string, target: string): void;
-  insertAlertEvent(e: AlertEvent): void;
+  insertAlertEvent(e: AlertEventInput): void;
   resolveAlertEvent(id: string, resolvedAt: number): void;
-  listAlertEvents(q?: { limit?: number; serviceId?: string; state?: string; source?: string }): AlertEvent[];
+  /** `test`: undefined = all, false = only real alerts, true = only test alerts. */
+  listAlertEvents(q?: { limit?: number; serviceId?: string; state?: string; source?: string; test?: boolean }): AlertEvent[];
+  getAlertEvent(id: string): AlertEvent | null;
+  /** First ack wins; `changed` is false when the event was already acked. Null when the id doesn't exist. */
+  ackAlertEvent(id: string, ack: { at: number; by: string; source: AckSource }): { event: AlertEvent; changed: boolean } | null;
+  linkTelegramMessage(l: { chatId: string; messageId: number; eventIds: string[]; sentAt: number }): void;
+  telegramMessagesForEvent(eventId: string): { chatId: string; messageId: number }[];
+  eventsForTelegramMessage(chatId: string, messageId: number): string[];
 
   dbStats(): DbStats;
 };

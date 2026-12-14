@@ -26,7 +26,7 @@ flowchart LR
     end
     subgraph Write["Write guard (x-obsy-action, no bearer, owner login)"]
         svcw["POST/PUT/DELETE /api/services/**"]
-        alw["PUT /api/alerts/config<br/>POST /api/alerts/rules<br/>DELETE /api/alerts/rules/:id<br/>POST /api/alerts/rules/:id/override<br/>POST/DELETE /api/alerts/mutes<br/>POST /api/alerts/test"]
+        alw["PUT /api/alerts/config<br/>POST /api/alerts/rules<br/>DELETE /api/alerts/rules/:id<br/>POST /api/alerts/rules/:id/override<br/>POST/DELETE /api/alerts/mutes<br/>POST /api/alerts/test<br/>POST /api/alerts/events/:id/ack"]
         tg["PUT /api/settings/telegram"]
         rs["POST /api/apps/:id/restart"]
     end
@@ -79,6 +79,7 @@ Action values:
 | `alerts-override` | `POST /api/alerts/rules/:id/override` |
 | `alerts-mute` | `POST` and `DELETE /api/alerts/mutes` |
 | `alerts-test` | `POST /api/alerts/test` |
+| `alerts-ack` | `POST /api/alerts/events/:id/ack` |
 | `settings-telegram` | `PUT /api/settings/telegram` |
 
 Why a custom header: a browser cannot add a custom header to a cross-origin request without a CORS preflight. Obsy does not answer preflights with permission. So another web site cannot trigger a change with a form or a simple `fetch`.
@@ -154,12 +155,12 @@ Status codes: `400` bad parameter (also an unknown app id: "container must be th
 
 ### `GET /api/alerts` — read
 
-Query: `service`, `state` (`firing` | `resolved`).
+Query: `service`, `state` (`firing` | `resolved`), `test` (`include` (default) | `exclude` | `only`; any other value gives `400`). `test` filters the `events` list only.
 
 ```jsonc
 {
   "now": 0,
-  "active": [ /* ActiveAlert: firing first, then newest */ ],
+  "active": [ /* ActiveAlert: firing first, then newest. Each has eventId, ackedAt, ackedBy */ ],
   "rules": [ /* RuleView: each rule with its instances, state, latest value, effective settings */ ],
   "catalogue": [ /* METRICS: the metrics a custom rule can use */ ],
   "defaultRuleIds": ["service-down", "..."],
@@ -173,8 +174,34 @@ Query: `service`, `state` (`firing` | `resolved`).
 
 ### `GET /api/alerts/events` — read
 
-Query: `limit` (1–200, default 50), `state` (`firing` | `resolved`), `service`, `source` (`engine` | `ai`).
-Answer: `{ "events": [{ id, ruleId, target, severity, state, value, threshold, message, source, startedAt, resolvedAt }] }`.
+Query: `limit` (1–200, default 50), `state` (`firing` | `resolved`), `service`, `source` (`engine` or `ai` in practice; any short token of letters, digits, `-` and `_` is accepted), `test` (`include` (default) | `exclude` | `only`).
+Answer: `{ "events": [{ id, ruleId, target, severity, state, value, threshold, message, source, startedAt, resolvedAt, ackedAt, ackedBy, ackSource, test }] }`.
+
+| Field | Meaning |
+| --- | --- |
+| `ackedAt` | Epoch ms of the acknowledgement, or `null` |
+| `ackedBy` | For Telegram: `@username`, else first name, else numeric user id, else `someone`. For the web: the Tailscale login (`web` when there is none). `null` when not acked. |
+| `ackSource` | `telegram` or `web`, or `null` |
+| `test` | `true` for a test alert (its `id` starts with `test-`) |
+
+Test alerts are kept for the same 365 days as other events. The AI rate limit (`POST /api/alerts/events`) never counts them.
+
+### `POST /api/alerts/events/:id/ack` — write (`alerts-ack`)
+
+Acknowledges an alert event from the web UI (the **Acknowledge** button). The body is empty.
+The same ack is possible from Telegram. Both are stored in `alert_events` (`acked_at`, `acked_by`, `ack_source`). See [alert engine, section 5.5](06-alert-engine.md#55-acknowledgements).
+
+- The first ack wins. A second ack answers `200` with `changed: false` and the first `ackedBy` and `ackedAt`.
+- `acked_by` is the Tailscale login of the request (`web` when there is none).
+- Telegram messages that show the event are edited after a changed ack.
+
+| Answer | When |
+| --- | --- |
+| `200 { event, changed }` | Acked, or already acked (`changed: false`). `event` has the fields of the events list. |
+| `403` | Bearer token, or the owner check failed |
+| `400` | Missing `x-obsy-action: alerts-ack` header |
+| `404 { error: "Alert event not found" }` | Unknown id |
+| `503 { error: "History is unavailable" }` | `obsy.db` not available |
 
 ### `POST /api/alerts/events` — AI token only
 
@@ -203,10 +230,20 @@ Raise or resolve an AI event. See [alert engine, section 9](06-alert-engine.md#9
 | `POST /api/alerts/rules/:ruleId/override` | `{ service?, enabled?, threshold?, for?, severity? }` (`null` removes a field) | Adds, changes or removes an override of a rule, rule-wide or for one service. |
 | `POST /api/alerts/mutes` | `{ rule?, service?, duration: "1h" \| "8h" \| "24h" \| "resolved" }` | Adds a mute. |
 | `DELETE /api/alerts/mutes` | `{ rule?, service? }` | Removes the mutes with this scope. |
-| `POST /api/alerts/test` | — | Sends a test notification to each notifier. Answers the result per notifier. |
+| `POST /api/alerts/test` | `{ kind?, ruleId?, target?, severity?, source?: "ai", eventId? }`, all optional; an empty body is a generic firing test | Sends a test alert to each notifier and records it as a test event (`test-…` id). `kind` is `firing` (default) or `resolved` (then `eventId` is required). See [alert engine, section 10](06-alert-engine.md#10-test-alerts). |
 | `PUT /api/settings/telegram` | `{ enabled?, notifyResolved?, quietHours?, repeat? }` | Changes `channels.telegram` only. |
 
-Unknown body keys give `400`. Validation errors give `422 { error, errors }`.
+`POST /api/alerts/test` answers:
+
+| Answer | When |
+| --- | --- |
+| `200 { results, eventId, kind, stored, telegram }` | Sent. `results` has one entry per notifier. `stored: false` means no history row (obsy.db unavailable). `telegram` is the Telegram status: a notifier that is not configured or switched off is skipped silently, so check `results` and `telegram` before you read `ok` as sent. |
+| `400` | Body is not a JSON object, an unknown field, a bad value (for example `kind` or `severity`), unknown `ruleId` or `target`, `eventId` that is not a test event, or one that is already resolved |
+| `404` | `resolved` with an unknown `eventId` |
+| `413` | Body larger than 16 KiB |
+| `503` | The first rule check has not run yet (within 15 s of start; a rule-based test, or an AI-style test with a service id as `target`), or obsy.db is unavailable (a `resolved` test) |
+
+Unknown body keys give `400`. Validation errors give `422 { error, errors }` (except `POST /api/alerts/test`, which answers `400` for bad values).
 An unknown rule or service gives `404`. While `alerts.json` on disk is invalid, edits give `409` (`PUT /api/alerts/config` still works, so that you can fix the file).
 
 ## 6. Services

@@ -134,6 +134,19 @@ CREATE TABLE check_hourly (
 ) WITHOUT ROWID;
 CREATE INDEX idx_check_hourly_s ON check_hourly(service_id, bucket);
 `,
+  // 1: alert acknowledgements, test alerts, Telegram message links
+  `
+ALTER TABLE alert_events ADD COLUMN acked_at INTEGER;
+ALTER TABLE alert_events ADD COLUMN acked_by TEXT;
+ALTER TABLE alert_events ADD COLUMN ack_source TEXT;
+ALTER TABLE alert_events ADD COLUMN test INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE alert_state ADD COLUMN acked_at INTEGER;
+CREATE TABLE telegram_messages (
+  chat_id TEXT NOT NULL, message_id INTEGER NOT NULL, event_id TEXT NOT NULL, sent_at INTEGER NOT NULL,
+  PRIMARY KEY (chat_id, message_id, event_id)
+) WITHOUT ROWID;
+CREATE INDEX idx_telegram_messages_event ON telegram_messages(event_id);
+`,
 ];
 
 export const ALL_TABLES = [
@@ -143,6 +156,7 @@ export const ALL_TABLES = [
   "service_metrics",
   "alert_events",
   "alert_state",
+  "telegram_messages",
   "host_hourly",
   "container_hourly",
   "service_metrics_hourly",
