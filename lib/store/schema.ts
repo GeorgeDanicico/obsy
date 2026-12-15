@@ -147,6 +147,14 @@ CREATE TABLE telegram_messages (
 ) WITHOUT ROWID;
 CREATE INDEX idx_telegram_messages_event ON telegram_messages(event_id);
 `,
+  // 2: the text of sent Telegram alert messages, so an ack can still rewrite them after a restart
+  `
+CREATE TABLE telegram_message_texts (
+  chat_id TEXT NOT NULL, message_id INTEGER NOT NULL, html TEXT NOT NULL, keyboard TEXT NOT NULL, lines TEXT NOT NULL,
+  sent_at INTEGER NOT NULL,
+  PRIMARY KEY (chat_id, message_id)
+) WITHOUT ROWID;
+`,
 ];
 
 export const ALL_TABLES = [
@@ -157,6 +165,7 @@ export const ALL_TABLES = [
   "alert_events",
   "alert_state",
   "telegram_messages",
+  "telegram_message_texts",
   "host_hourly",
   "container_hourly",
   "service_metrics_hourly",

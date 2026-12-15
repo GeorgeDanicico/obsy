@@ -38,6 +38,8 @@ function createRuntime(): AlertRuntime {
     messages: {
       link: (chatId, messageId, eventIds, sentAt) => openDb().linkTelegramMessage({ chatId, messageId, eventIds, sentAt }),
       forEvent: (eventId) => openDb().telegramMessagesForEvent(eventId),
+      saveText: (chatId, messageId, message, sentAt) => openDb().saveTelegramMessageText({ chatId, messageId, sentAt, ...message }),
+      text: (chatId, messageId) => openDb().telegramMessageText(chatId, messageId),
     },
   });
   const webhook = new WebhookNotifier();

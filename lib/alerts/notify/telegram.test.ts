@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import type { AlertNotification } from "../types";
-import { MAX_REMEMBERED_MESSAGES, TelegramNotifier, type TelegramMessageLog, type TelegramNotifierOptions } from "./telegram";
+import { MAX_REMEMBERED_MESSAGES, TelegramNotifier, type SentMessage, type TelegramMessageLog, type TelegramNotifierOptions } from "./telegram";
 
 const TOKEN = "123456:SECRET-token_abc";
 const env = { TELEGRAM_BOT_TOKEN: TOKEN, TELEGRAM_CHAT_ID: "-1004321", OBSY_TIMEZONE: "UTC" };
@@ -370,16 +370,19 @@ describe("TelegramNotifier", () => {
         await notifier.deliver([n({ eventId: E1 }), n({ eventId: E2, ruleId: "r2" })]);
         const original = bodies(f)[0].text as string;
         const line = notifier.ackLine("@george <x>", T, "Host CPU");
-        expect(line).toBe("✅ Host CPU acknowledged by @george &lt;x&gt; at 12:00");
+        expect(line).toBe("👀 Host CPU acknowledged by @george &lt;x&gt; at 12:00");
         expect(await notifier.markAcknowledged("-1004321", 100, [line], [E2])).toBe(true);
         const [edit] = editBodies(f, "editMessageText");
-        expect(edit).toMatchObject({ chat_id: "-1004321", message_id: 100, parse_mode: "HTML", text: `${original}\n${line}` });
+        // The acked alert's dot turns orange; the other keeps its warning dot.
+        const oneAcked = original.replace("\n🟡 ", "\n🟠 ");
+        expect(oneAcked).not.toBe(original);
+        expect(edit).toMatchObject({ chat_id: "-1004321", message_id: 100, parse_mode: "HTML", text: `${oneAcked}\n${line}` });
         expect(edit.reply_markup.inline_keyboard).toEqual([[expect.objectContaining({ callback_data: `ack:${E2}` })]]);
 
         // Second ack: builds on the edited text; nothing left → the keyboard goes (editMessageText without reply_markup).
         expect(await notifier.markAcknowledged("-1004321", 100, ["second"], [])).toBe(true);
         const second = editBodies(f, "editMessageText")[1];
-        expect(second.text).toBe(`${original}\n${line}\nsecond`);
+        expect(second.text).toBe(`${original.replaceAll("\n🟡 ", "\n🟠 ")}\n${line}\nsecond`);
         expect(second.reply_markup).toBeUndefined();
       });
 
@@ -392,13 +395,48 @@ describe("TelegramNotifier", () => {
         expect(editBodies(f, "editMessageText")[0].reply_markup.inline_keyboard.map((r: { callback_data: string }[]) => r[0].callback_data)).toEqual([`ack:${E2}`, `ack:${E3}`, "ackall"]);
       });
 
+      it("a single alert: its headline dot turns orange, also for a test alert (dot on the second line)", async () => {
+        const f = sentFetch(100);
+        const { notifier } = make(f);
+        await notifier.deliver([n({ eventId: E1, severity: "critical" })]);
+        await notifier.deliver([n({ eventId: E2, test: true })]);
+        await notifier.markAcknowledged("-1004321", 100, ["ack"], []);
+        await notifier.markAcknowledged("-1004321", 101, ["ack"], []);
+        const [first, second] = editBodies(f, "editMessageText").map((b) => b.text as string);
+        expect(first.startsWith("🟠 <b>CRITICAL · Host (vps): Host CPU</b>")).toBe(true);
+        expect(first).not.toContain("🔴");
+        expect(second.split("\n").slice(0, 2)).toEqual(["🧪 Test from Obsy", "🟠 <b>WARNING · Host (vps): Host CPU</b>"]);
+      });
+
+      it("saves the text with the message log and edits from it after a restart", async () => {
+        const saved = new Map<string, SentMessage>();
+        const messages = {
+          link: vi.fn(),
+          forEvent: vi.fn(() => []),
+          saveText: vi.fn((chatId: string, messageId: number, m: SentMessage) => void saved.set(`${chatId}:${messageId}`, structuredClone(m))),
+          text: vi.fn((chatId: string, messageId: number) => saved.get(`${chatId}:${messageId}`) ?? null),
+        } satisfies TelegramMessageLog;
+        const f = sentFetch(100);
+        await make(f, { messages }).notifier.deliver([n({ eventId: E1 }), n({ eventId: E2, ruleId: "r2", severity: "critical", ruleName: "Disk" })]);
+        expect(messages.saveText).toHaveBeenCalledTimes(1);
+        const original = bodies(f)[0].text as string;
+
+        const restarted = make(f, { messages }).notifier; // empty in-memory cache
+        expect(await restarted.markAcknowledged("-1004321", 100, ["ack"], [E1])).toBe(true);
+        const [edit] = editBodies(f, "editMessageText");
+        expect(edit.text).toBe(`${original.replace("\n🔴 ", "\n🟠 ")}\nack`);
+        expect(edit.reply_markup.inline_keyboard).toEqual([[expect.objectContaining({ callback_data: `ack:${E1}` })]]);
+        // The edit is saved too, so the next ack builds on it.
+        expect(saved.get("-1004321:100")?.html).toBe(edit.text);
+      });
+
       it("without new lines only the keyboard is edited", async () => {
         const f = sentFetch(100);
         const { notifier } = make(f);
         await notifier.deliver([n({ eventId: E1 }), n({ eventId: E2, ruleId: "r2" })]);
-        expect(await notifier.markAcknowledged("-1004321", 100, [], [E1])).toBe(true);
+        expect(await notifier.markAcknowledged("-1004321", 100, [], [E1, E2])).toBe(true);
         expect(editBodies(f, "editMessageText")).toHaveLength(0);
-        expect(editBodies(f, "editMessageReplyMarkup")[0].reply_markup.inline_keyboard).toEqual([[expect.objectContaining({ callback_data: `ack:${E1}` })]]);
+        expect(editBodies(f, "editMessageReplyMarkup")[0].reply_markup.inline_keyboard.map((r: { callback_data: string }[]) => r[0].callback_data)).toEqual([`ack:${E1}`, `ack:${E2}`, "ackall"]);
       });
 
       it("treats 'message is not modified' as success", async () => {

@@ -293,7 +293,7 @@ describe("acks, test alerts and telegram links", () => {
     raw.close();
     const s = openStore(file);
     expect(s.schemaVersion()).toBe(MIGRATIONS.length);
-    expect(MIGRATIONS.length).toBe(2);
+    expect(MIGRATIONS.length).toBe(3);
     expect(s.getAlertEvent("old")).toMatchObject({ id: "old", ackedAt: null, ackedBy: null, ackSource: null, test: false });
     expect(s.getAlertStates()[0]).toMatchObject({ ruleId: "r", ackedAt: null });
     expect(s.dbStats().rows.telegram_messages).toBe(0);
@@ -358,6 +358,21 @@ describe("acks, test alerts and telegram links", () => {
     expect(s.telegramMessagesForEvent("zzz")).toEqual([]);
     expect(s.eventsForTelegramMessage("c1", 7)).toEqual(["a", "b"]);
     expect(s.eventsForTelegramMessage("c1", 8)).toEqual([]);
+  });
+
+  it("saves telegram message texts, replaces them on edit (keeping sent_at) and prunes them with the links", () => {
+    const s = mk();
+    const keyboard = [[{ text: "✅ Ack x", callback_data: "ack:a" }]];
+    s.saveTelegramMessageText({ chatId: "c", messageId: 1, html: "🔴 <b>x</b>", keyboard, lines: { a: "🔴 <b>x</b>" }, sentAt: NOW - 400 * DAY_MS });
+    s.saveTelegramMessageText({ chatId: "c", messageId: 2, html: "🟡 y", keyboard: [], lines: {}, sentAt: NOW - DAY_MS });
+    expect(s.telegramMessageText("c", 1)).toEqual({ html: "🔴 <b>x</b>", keyboard, lines: { a: "🔴 <b>x</b>" } });
+    expect(s.telegramMessageText("c", 3)).toBeNull();
+    s.saveTelegramMessageText({ chatId: "c", messageId: 2, html: "🟠 y\nack", keyboard: [], lines: {}, sentAt: NOW });
+    expect(s.telegramMessageText("c", 2)?.html).toBe("🟠 y\nack");
+    s.runMaintenance(NOW);
+    expect(s.telegramMessageText("c", 1)).toBeNull();
+    expect(s.telegramMessageText("c", 2)).not.toBeNull(); // sent_at stayed NOW - 1 day
+    expect(s.runMaintenance(NOW + 365 * DAY_MS) && s.telegramMessageText("c", 2)).toBeNull();
   });
 
   it("filters listAlertEvents by test", () => {

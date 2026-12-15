@@ -93,6 +93,13 @@ export type AlertStateInput = Omit<AlertStateRow, "ackedAt"> & { ackedAt?: numbe
 
 export type AckSource = "telegram" | "web";
 
+/** A sent Telegram alert message: its HTML, inline keyboard, and each alert's line by event id. */
+export type TelegramMessageText = {
+  html: string;
+  keyboard: { text: string; callback_data: string }[][];
+  lines: Record<string, string>;
+};
+
 export type AlertEvent = {
   id: string;
   ruleId: string;
@@ -165,6 +172,10 @@ export type Store = {
   linkTelegramMessage(l: { chatId: string; messageId: number; eventIds: string[]; sentAt: number }): void;
   telegramMessagesForEvent(eventId: string): { chatId: string; messageId: number }[];
   eventsForTelegramMessage(chatId: string, messageId: number): string[];
+  /** Saves or replaces a sent message's text (`sent_at` keeps the first value); pruned with `telegram_messages`. */
+  saveTelegramMessageText(m: TelegramMessageText & { chatId: string; messageId: number; sentAt: number }): void;
+  /** Null when not saved or unreadable. */
+  telegramMessageText(chatId: string, messageId: number): TelegramMessageText | null;
 
   dbStats(): DbStats;
 };

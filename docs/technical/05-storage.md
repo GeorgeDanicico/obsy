@@ -25,7 +25,7 @@ The collector and the alert engine catch this, continue in memory, and retry eve
 
 The schema is versioned with SQLite `PRAGMA user_version`.
 `MIGRATIONS` in `schema.ts` is an append-only list: entry `i` migrates from version `i` to `i + 1`.
-There are two migrations: version 0 → 1 creates the tables, and version 1 → 2 adds the acknowledgement, test alert and Telegram link columns and table (section 2.3). A database that is started by this code ends at `user_version = 2`. Migrations run in one start-up step, so back up `obsy.db` before you upgrade if the history matters to you.
+There are three migrations: version 0 → 1 creates the tables, version 1 → 2 adds the acknowledgement, test alert and Telegram link columns and table, and version 2 → 3 adds `telegram_message_texts` (section 2.3). A database that is started by this code ends at `user_version = 3`. Migrations run in one start-up step, so back up `obsy.db` before you upgrade if the history matters to you.
 
 ```mermaid
 erDiagram
@@ -98,6 +98,14 @@ erDiagram
         TEXT event_id PK "v2"
         INTEGER sent_at
     }
+    telegram_message_texts {
+        TEXT chat_id PK "v3"
+        INTEGER message_id PK
+        TEXT html
+        TEXT keyboard "JSON"
+        TEXT lines "JSON, event id to its line"
+        INTEGER sent_at
+    }
     host_hourly {
         INTEGER bucket PK "start of hour"
         INTEGER n
@@ -131,6 +139,7 @@ erDiagram
     check_results ||..|| check_hourly : "rolled up into"
     alert_state ||..o| alert_events : "a firing state has one open event"
     alert_events ||..o{ telegram_messages : "linked by event_id (a message can hold several events)"
+    telegram_messages }o..|| telegram_message_texts : "same chat_id and message_id"
 ```
 
 There are no foreign keys between tables. Service ids and container names come from `services.json`, which can change at any time.
@@ -145,6 +154,7 @@ There are no foreign keys between tables. Service ids and container names come f
 | `service_metrics` | `ts`; `(service_id, ts)` |
 | `alert_events` | `started_at`; `target` |
 | `telegram_messages` | Primary key `(chat_id, message_id, event_id)` `WITHOUT ROWID`; `event_id` (v2) |
+| `telegram_message_texts` | Primary key `(chat_id, message_id)` `WITHOUT ROWID` (v3) |
 | `*_hourly` | Primary key `(bucket, keys…)` `WITHOUT ROWID`; plus `(key, bucket)` for container, service and check |
 
 ### 2.2 Hourly tables
@@ -166,9 +176,10 @@ Migration 1 → 2 (`MIGRATIONS[1]` in `schema.ts`) changes the alert tables only
 | `alert_events` | `test` | `1` for a test alert (`id` starts with `test-`), else `0`. Test rows never affect real alert state. |
 | `alert_state` | `acked_at` | The acknowledgement of the current firing incident. It is kept on a plain upsert, so a restart does not forget it. |
 | `telegram_messages` | `(chat_id, message_id, event_id)` | Which Telegram message shows which event. One message can show several events (batches, "Ack all"). Used to edit the message after an ack and to reply under it when the alert resolves. |
+| `telegram_message_texts` | `(chat_id, message_id)` | The message as last sent or edited: `html`, `keyboard` (JSON) and `lines` (JSON: each alert's line by event id, whose dot turns 🟠 on ack). Lets an ack rewrite the message after a restart. An edit replaces the row but keeps `sent_at`. |
 
 The first ack wins: `ackAlertEvent` writes only while `acked_at IS NULL`, so a second ack keeps the first `acked_by` and `acked_at`.
-Rows in `telegram_messages` are removed with the alert events (365 days, section 3).
+Rows in `telegram_messages` and `telegram_message_texts` are removed with the alert events (365 days by `sent_at`, section 3).
 
 Test rows in `alert_events` come from `POST /api/alerts/test`. The AI rate limit ignores them (`test: false` in the query).
 
@@ -180,7 +191,7 @@ Test rows in `alert_events` come from `POST /api/alerts/test`. The AI rate limit
 | --- | --- |
 | Raw rows (1-minute samples, check results, service metrics) | 7 days |
 | Hourly rows | 90 days |
-| Alert events, with their Telegram message links (`telegram_messages`) | 365 days |
+| Alert events, with their Telegram message links and texts (`telegram_messages`, `telegram_message_texts`) | 365 days |
 
 `runMaintenance(now)` runs one time at start and then every hour. It does the roll-ups and the deletes in one transaction. After the commit, it runs `PRAGMA optimize`:
 
@@ -190,7 +201,7 @@ flowchart TB
     R1 --> R2["INSERT OR REPLACE INTO check_hourly<br/>COUNT, SUM(ok), AVG(latency), MAX(latency)"]
     R2 --> D1["DELETE raw rows WHERE ts less than cutoff"]
     D1 --> D2["DELETE hourly rows WHERE bucket less than now − 90 days"]
-    D2 --> D3["DELETE alert_events WHERE started_at less than now − 365 days;<br/>DELETE telegram_messages WHERE sent_at less than the same cutoff"]
+    D2 --> D3["DELETE alert_events WHERE started_at less than now − 365 days;<br/>DELETE telegram_messages and telegram_message_texts WHERE sent_at less than the same cutoff"]
     D3 --> CM["COMMIT"]
     CM --> O["PRAGMA optimize (best effort, outside the transaction)"]
 ```

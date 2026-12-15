@@ -7,10 +7,12 @@ import { getAlertsConfig, resolveAlertsConfig, type ResolvedAlertsConfig } from 
 import type { AlertNotification, Notifier } from "../types";
 import {
   ackKeyboard,
+  alertLines,
   appendLines,
   formatAckLine,
   formatBatch,
   formatQuietSummary,
+  markAlertLinesAcknowledged,
   minutesOfDay,
   remainingAckKeyboard,
   type FormatOptions,
@@ -30,11 +32,21 @@ export const MAX_TIMER_MS = 30 * 60_000;
 /** Sent messages (HTML + keyboard) remembered for later edits; the oldest is forgotten first. */
 export const MAX_REMEMBERED_MESSAGES = 200;
 
-/** Where sent alert messages are recorded (the runtime wires the store's `telegram_messages`). */
+/**
+ * What was sent (and last edited to), so an ack can rewrite the message: its HTML, its keyboard, and the line of each
+ * alert (by event id) whose dot turns orange once that alert is acknowledged.
+ */
+export type SentMessage = { html: string; keyboard: InlineKeyboard; lines: Record<string, string> };
+
+/** Where sent alert messages are recorded (the runtime wires the store's `telegram_messages` and `telegram_message_texts`). */
 export type TelegramMessageLog = {
   link(chatId: string, messageId: number, eventIds: string[], sentAt: number): void;
   /** Oldest first. */
   forEvent(eventId: string): { chatId: string; messageId: number }[];
+  /** Saves (or replaces) a message's text, so it can still be edited after a restart. */
+  saveText?(chatId: string, messageId: number, message: SentMessage, sentAt: number): void;
+  /** The saved text, or null. */
+  text?(chatId: string, messageId: number): SentMessage | null;
 };
 
 export type TelegramResponse = { ok: boolean; status: number; body: unknown };
@@ -126,8 +138,8 @@ export class TelegramNotifier implements Notifier {
   private readonly setTimer: (fn: () => void, ms: number) => unknown;
   private readonly clearTimer: (handle: unknown) => void;
   private readonly messages: TelegramMessageLog;
-  /** `${chatId}:${messageId}` → what was sent, for markAcknowledged. Map order = age. */
-  private readonly sent = new Map<string, { html: string; keyboard: InlineKeyboard }>();
+  /** `${chatId}:${messageId}` → what was sent, for markAcknowledged (a cache of the message log's texts). Map order = age. */
+  private readonly sent = new Map<string, SentMessage>();
 
   private held: AlertNotification[] = [];
   private resolvedOvernight: string[] = [];
@@ -239,7 +251,10 @@ export class TelegramNotifier implements Notifier {
     const buttons = ackKeyboard(batch);
     const replyTo = buttons ? undefined : this.replyTarget(credentials.chatId, batch);
     const sent = await this.send(credentials, text, isTest, { keyboard: buttons?.keyboard, replyTo });
-    if (sent && buttons) this.linkSent(credentials.chatId, sent.messageId, text, sent.keyboardSent ? buttons : { ...buttons, keyboard: [] });
+    if (sent && buttons) {
+      const lines = alertLines(batch, this.formatOptions());
+      this.linkSent(credentials.chatId, sent.messageId, { html: text, keyboard: sent.keyboardSent ? buttons.keyboard : [], lines }, buttons.eventIds);
+    }
   }
 
   /** A resolved-only batch for one event threads under the most recent message of that event in the configured chat. */
@@ -256,20 +271,34 @@ export class TelegramNotifier implements Notifier {
     }
   }
 
-  private linkSent(chatId: string, messageId: number, html: string, buttons: { keyboard: InlineKeyboard; eventIds: string[] }) {
-    this.remember(chatId, messageId, html, buttons.keyboard);
+  private linkSent(chatId: string, messageId: number, message: SentMessage, eventIds: string[]) {
+    this.remember(chatId, messageId, message);
+    const now = this.now();
     try {
-      this.messages.link(chatId, messageId, buttons.eventIds, this.now());
+      this.messages.link(chatId, messageId, eventIds, now);
+      this.messages.saveText?.(chatId, messageId, message, now);
     } catch (error) {
       this.log(`telegram: could not record the sent message: ${this.errorText(error, null)}`);
     }
   }
 
-  private remember(chatId: string, messageId: number, html: string, keyboard: InlineKeyboard) {
+  private remember(chatId: string, messageId: number, message: SentMessage) {
     const id = `${chatId}:${messageId}`;
     this.sent.delete(id);
-    this.sent.set(id, { html, keyboard });
+    this.sent.set(id, message);
     while (this.sent.size > MAX_REMEMBERED_MESSAGES) this.sent.delete(this.sent.keys().next().value as string);
+  }
+
+  /** The message as last sent or edited: from memory, else from the message log (after a restart). */
+  private sentMessage(chatId: string, messageId: number): SentMessage | null {
+    const cached = this.sent.get(`${chatId}:${messageId}`);
+    if (cached) return cached;
+    try {
+      return this.messages.text?.(chatId, messageId) ?? null;
+    } catch (error) {
+      this.log(`telegram: could not read the saved message: ${this.errorText(error, null)}`);
+      return null;
+    }
   }
 
   private hold(n: AlertNotification) {
@@ -338,7 +367,10 @@ export class TelegramNotifier implements Notifier {
     const buttons = ackKeyboard(this.held);
     try {
       const sent = await this.send(credentials, text, false, { keyboard: buttons?.keyboard });
-      if (sent && buttons) this.linkSent(credentials.chatId, sent.messageId, text, sent.keyboardSent ? buttons : { ...buttons, keyboard: [] });
+      if (sent && buttons) {
+        const lines = alertLines(this.held, this.formatOptions(), false);
+        this.linkSent(credentials.chatId, sent.messageId, { html: text, keyboard: sent.keyboardSent ? buttons.keyboard : [], lines }, buttons.eventIds);
+      }
       this.held = [];
       this.resolvedOvernight = [];
     } catch (error) {
@@ -470,7 +502,7 @@ export class TelegramNotifier implements Notifier {
     };
   }
 
-  /** "✅ Acknowledged by @george at 14:02" in OBSY_TIMEZONE (HTML, escaped), for `markAcknowledged`. */
+  /** "👀 Acknowledged by @george at 14:02" in OBSY_TIMEZONE (HTML, escaped), for `markAcknowledged`. */
   ackLine(by: string, at: number, what?: string): string {
     return formatAckLine(by, at, this.env.OBSY_TIMEZONE, what);
   }
@@ -483,20 +515,22 @@ export class TelegramNotifier implements Notifier {
   }
 
   /**
-   * After an ack: appends `ackLines` (HTML, e.g. from `ackLine`) to the message and keeps only the buttons of
-   * `remainingEventIds` ("Ack all" only while 2+ remain; none → keyboard removed). Without the original message in
-   * memory (restart, evicted) the text cannot be rebuilt: only the keyboard is removed, and only when nothing remains.
+   * After an ack: turns the dot of every acknowledged alert of the message (linked, not in `remainingEventIds`) orange,
+   * appends `ackLines` (HTML, e.g. from `ackLine`) and keeps only the buttons of `remainingEventIds` ("Ack all" only
+   * while 2+ remain; none → keyboard removed). The message text comes from memory, else from the message log; without
+   * either (sent before this was saved, or pruned) only the keyboard is removed, and only when nothing remains.
    * Never throws; "message is not modified" counts as success. Returns false when Telegram refused or was unreachable.
    */
   async markAcknowledged(chatId: string, messageId: number, ackLines: string[], remainingEventIds: string[]): Promise<boolean> {
-    const id = `${chatId}:${messageId}`;
-    const original = this.sent.get(id);
+    const original = this.sentMessage(chatId, messageId);
     if (!original) {
       if (remainingEventIds.length) return true;
       return this.edit("editMessageReplyMarkup", { chat_id: chatId, message_id: messageId, reply_markup: { inline_keyboard: [] } });
     }
+    const remaining = new Set(remainingEventIds);
+    const acked = Object.entries(original.lines ?? {}).filter(([eventId]) => !remaining.has(eventId)).map(([, line]) => line);
     const keyboard = remainingAckKeyboard(original.keyboard, remainingEventIds);
-    const html = appendLines(original.html, ackLines);
+    const html = appendLines(markAlertLinesAcknowledged(original.html, acked), ackLines);
     let ok: boolean;
     if (html !== original.html) {
       // One call: editMessageText without reply_markup would drop the keyboard, so it carries the new one.
@@ -506,7 +540,15 @@ export class TelegramNotifier implements Notifier {
     } else {
       ok = await this.edit("editMessageReplyMarkup", { chat_id: chatId, message_id: messageId, reply_markup: { inline_keyboard: keyboard } });
     }
-    if (ok && this.sent.has(id)) this.sent.set(id, { html, keyboard });
+    if (ok) {
+      const updated: SentMessage = { ...original, html, keyboard };
+      this.remember(chatId, messageId, updated);
+      try {
+        this.messages.saveText?.(chatId, messageId, updated, this.now());
+      } catch (error) {
+        this.log(`telegram: could not save the edited message: ${this.errorText(error, null)}`);
+      }
+    }
     return ok;
   }
 
