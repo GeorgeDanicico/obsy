@@ -4,12 +4,14 @@ import type { AlertNotification } from "../types";
 import {
   ackCallbackData,
   ackKeyboard,
+  alertLines,
   appendLines,
   escapeHtml,
   formatAckLine,
   formatBatch,
   formatDuration,
   formatQuietSummary,
+  markAlertLinesAcknowledged,
   MAX_ACK_BUTTONS,
   parseAckCallback,
   remainingAckKeyboard,
@@ -54,7 +56,7 @@ describe("formatBatch", () => {
   });
   it("warning icon and no link without OBSY_PUBLIC_URL", () => {
     const text = formatBatch([{ ...base, severity: "warning", ruleId: "host-cpu", ruleName: "Host CPU", targetLabel: "Host (vps)" }], { ...opts, publicUrl: undefined });
-    expect(text).toBe(`🟠 <b>WARNING · Host (vps): Host CPU</b>\nCheck "home" failed 2× — HTTP 502\nSince 14:28 · production-vps`);
+    expect(text).toBe(`🟡 <b>WARNING · Host (vps): Host CPU</b>\nCheck "home" failed 2× — HTTP 502\nSince 14:28 · production-vps`);
   });
   it("single resolved", () => {
     expect(formatBatch([{ ...base, kind: "resolved" }], { ...opts, publicUrl: "" })).toBe(
@@ -78,7 +80,7 @@ describe("formatBatch", () => {
     const lines = text.split("\n");
     expect(lines[0]).toBe("<b>3 alerts on production-vps</b>");
     expect(lines[1]).toContain("🔴");
-    expect(lines[2]).toContain("🟠");
+    expect(lines[2]).toContain("🟡");
     expect(lines[3]).toBe("✅ Wiki: Slow (4 min) · 14:28");
     expect(lines[4]).toBe("Open: https://obsy.example.ts.net/alerts");
   });
@@ -170,9 +172,9 @@ describe("ack buttons", () => {
   });
 
   it("ack line: escaped, clock in the timezone", () => {
-    expect(formatAckLine("@george", T, "Europe/Berlin")).toBe("✅ Acknowledged by @george at 14:28");
-    expect(formatAckLine("<Bob & Co>", T, "UTC", "Host <CPU>")).toBe("✅ Host &lt;CPU&gt; acknowledged by &lt;Bob &amp; Co&gt; at 13:28");
-    expect(formatAckLine("  ", T, "UTC")).toBe("✅ Acknowledged by someone at 13:28");
+    expect(formatAckLine("@george", T, "Europe/Berlin")).toBe("👀 Acknowledged by @george at 14:28");
+    expect(formatAckLine("<Bob & Co>", T, "UTC", "Host <CPU>")).toBe("👀 Host &lt;CPU&gt; acknowledged by &lt;Bob &amp; Co&gt; at 13:28");
+    expect(formatAckLine("  ", T, "UTC")).toBe("👀 Acknowledged by someone at 13:28");
   });
 
   it("appendLines stays within the limit by dropping whole original lines", () => {
@@ -183,5 +185,33 @@ describe("ack buttons", () => {
     expect(text.length).toBeLessThanOrEqual(TELEGRAM_LIMIT);
     expect(text.endsWith("\n…\n✅ Acknowledged by @george at 14:02")).toBe(true);
     expect(text.split("\n").slice(0, -2).every((line) => /^<b>line \d+<\/b> x+$/.test(line))).toBe(true);
+  });
+});
+
+describe("acknowledged alert lines", () => {
+  it("recolours only the acked alert's line in a batch, and is idempotent", () => {
+    const batch = [base, { ...base, eventId: "e2", severity: "warning" as const, targetLabel: "Other", serviceName: "Other" }, { ...base, eventId: "e3", kind: "resolved" as const }];
+    const html = formatBatch(batch, opts);
+    const lines = alertLines(batch, opts);
+    expect(Object.keys(lines)).toEqual(["e1", "e2"]);
+    const once = markAlertLinesAcknowledged(html, [lines.e2]);
+    expect(once).toContain("\n🔴 <b>Expense Tracker is down");
+    expect(once).toContain("\n🟠 <b>Other is down");
+    expect(once).not.toContain("🟡");
+    expect(markAlertLinesAcknowledged(once, [lines.e2])).toBe(once);
+    expect(once).toContain("✅ Expense Tracker is back up"); // resolved keeps its tick
+  });
+
+  it("recolours a single alert's headline and a reminder's 🔁", () => {
+    for (const n of [base, { ...base, kind: "reminder" as const }]) {
+      const html = formatBatch([n], opts);
+      const out = markAlertLinesAcknowledged(html, Object.values(alertLines([n], opts)));
+      expect(out.startsWith("🟠 <b>")).toBe(true);
+      expect(out.slice(2)).toBe(html.slice(2));
+    }
+  });
+
+  it("leaves a line that is not in the message (cut by the length limit) alone", () => {
+    expect(markAlertLinesAcknowledged("header\n🔴 <b>a</b>", ["🔴 <b>b</b>"])).toBe("header\n🔴 <b>a</b>");
   });
 });

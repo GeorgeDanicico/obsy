@@ -179,7 +179,7 @@ cd ~/.config/obsy
 sqlite3 obsy.db ".backup '$HOME/backups/obsy-$(date +%F).db'"
 ```
 
-Back it up before you upgrade Obsy. The first start with this version migrates `obsy.db` to schema version 2 (`PRAGMA user_version = 2`), which adds the acknowledgement and test-alert columns and the `telegram_messages` table.
+Back it up before you upgrade Obsy. The first start with this version migrates `obsy.db` to schema version 3 (`PRAGMA user_version = 3`), which adds the acknowledgement and test-alert columns and the `telegram_messages` and `telegram_message_texts` tables. Messages sent before the upgrade have no saved text: an ack after a restart only removes their buttons.
 
 To restore a JSON file, copy a backup over it. Obsy loads it automatically.
 

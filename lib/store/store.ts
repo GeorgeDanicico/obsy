@@ -238,6 +238,7 @@ function createStore(db: DatabaseSync, filePath: string, inMemory: boolean): Sto
       res.deletedTelegramMessages = Number(
         stmt("DELETE FROM telegram_messages WHERE sent_at < ?").run(eventsCutoff).changes,
       );
+      stmt("DELETE FROM telegram_message_texts WHERE sent_at < ?").run(eventsCutoff);
     });
     try {
       db.exec("PRAGMA optimize");
@@ -527,6 +528,25 @@ function createStore(db: DatabaseSync, filePath: string, inMemory: boolean): Sto
       return all("SELECT chat_id, message_id FROM telegram_messages WHERE event_id = :eventId ORDER BY sent_at, message_id", { eventId }).map(
         (r) => ({ chatId: String(r.chat_id), messageId: Number(r.message_id) }),
       );
+    },
+    saveTelegramMessageText(m) {
+      // sent_at stays the first send's time: retention counts from when the message was sent, not last edited.
+      stmt(
+        `INSERT INTO telegram_message_texts (chat_id, message_id, html, keyboard, lines, sent_at) VALUES (?,?,?,?,?,?)
+         ON CONFLICT (chat_id, message_id) DO UPDATE SET html = excluded.html, keyboard = excluded.keyboard, lines = excluded.lines`,
+      ).run(m.chatId, m.messageId, m.html, JSON.stringify(m.keyboard), JSON.stringify(m.lines), m.sentAt);
+    },
+    telegramMessageText(chatId, messageId) {
+      const row = get("SELECT html, keyboard, lines FROM telegram_message_texts WHERE chat_id = :chatId AND message_id = :messageId", { chatId, messageId });
+      if (!row) return null;
+      try {
+        const keyboard = JSON.parse(String(row.keyboard));
+        const lines = JSON.parse(String(row.lines));
+        if (!Array.isArray(keyboard) || !lines || typeof lines !== "object" || Array.isArray(lines)) return null;
+        return { html: String(row.html), keyboard, lines };
+      } catch {
+        return null;
+      }
     },
     eventsForTelegramMessage(chatId, messageId) {
       return all("SELECT event_id FROM telegram_messages WHERE chat_id = :chatId AND message_id = :messageId ORDER BY event_id", { chatId, messageId }).map((r) =>

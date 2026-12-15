@@ -48,7 +48,12 @@ export function minutesOfDay(ms: number, timezone?: string): number {
   return h * 60 + m;
 }
 
-const SEVERITY_ICON: Record<Severity, string> = { critical: "🔴", warning: "🟠", info: "🔵" };
+const SEVERITY_ICON: Record<Severity, string> = { critical: "🔴", warning: "🟡", info: "🔵" };
+const REMINDER_ICON = "🔁";
+/** Replaces the severity (or reminder) dot of an alert once it is acknowledged. Resolved messages keep ✅. */
+export const ACK_ICON = "🟠";
+/** Starts the line added to a message when one of its alerts is acknowledged. */
+export const ACK_LINE_ICON = "👀";
 
 function title(n: AlertNotification): string {
   if (n.source === "ai") return `🤖 ${n.ruleName}`;
@@ -66,7 +71,7 @@ function headline(n: AlertNotification): string {
   const test = n.test ? "🧪 Test from Obsy\n" : "";
   const label = n.severity.toUpperCase();
   if (n.kind === "resolved") return `${test}✅ <b>RESOLVED · ${escapeHtml(title(n))}</b> (down ${formatDuration(n.durationMs)})`;
-  if (n.kind === "reminder") return `${test}🔁 <b>STILL FIRING · ${label} · ${escapeHtml(title(n))}</b>`;
+  if (n.kind === "reminder") return `${test}${REMINDER_ICON} <b>STILL FIRING · ${label} · ${escapeHtml(title(n))}</b>`;
   return `${test}${SEVERITY_ICON[n.severity]} <b>${label} · ${escapeHtml(title(n))}</b>`;
 }
 
@@ -83,7 +88,7 @@ function formatSingle(n: AlertNotification, options: FormatOptions): string {
 function compactLine(n: AlertNotification, options: FormatOptions): string {
   const clock = formatClock(n.kind === "resolved" ? n.at : n.startedAt, options.timezone);
   if (n.kind === "resolved") return `✅ ${escapeHtml(title(n))} (${formatDuration(n.durationMs)}) · ${clock}`;
-  const icon = n.kind === "reminder" ? "🔁" : SEVERITY_ICON[n.severity];
+  const icon = n.kind === "reminder" ? REMINDER_ICON : SEVERITY_ICON[n.severity];
   return `${icon} <b>${escapeHtml(title(n))}</b> — ${escapeHtml(clip(n.message, COMPACT_MESSAGE))} · ${clock}`;
 }
 
@@ -199,10 +204,44 @@ export function remainingAckKeyboard(keyboard: InlineKeyboard, remainingEventIds
   return rows;
 }
 
-/** "✅ Acknowledged by @george at 14:02" (HTML; `by` and `what` are escaped). `what` names the alert when the message has several. */
+/** "👀 Acknowledged by @george at 14:02" (HTML; `by` and `what` are escaped). `what` names the alert when the message has several. */
 export function formatAckLine(by: string, at: number, timezone?: string, what?: string): string {
   const subject = what ? `${escapeHtml(clip(what, ACK_LABEL_MAX * 2))} acknowledged` : "Acknowledged";
-  return `✅ ${subject} by ${escapeHtml(clip(by.trim() || "someone", 64))} at ${formatClock(at, timezone)}`;
+  return `${ACK_LINE_ICON} ${subject} by ${escapeHtml(clip(by.trim() || "someone", 64))} at ${formatClock(at, timezone)}`;
+}
+
+/**
+ * The line of a formatted message (`formatBatch` / `formatQuietSummary` of the same notifications and options) that
+ * starts with each acknowledgeable alert's dot, by event id: what `markAlertLinesAcknowledged` recolours later.
+ * Resolved notifications have none.
+ */
+export function alertLines(batch: readonly AlertNotification[], options: FormatOptions, single = batch.length === 1): Record<string, string> {
+  const lines: Record<string, string> = {};
+  for (const n of batch) {
+    if (n.kind === "resolved" || !n.eventId || n.eventId in lines) continue;
+    // A test headline is "🧪 Test from Obsy\n<dot> …": the dot line is the last one.
+    lines[n.eventId] = single ? headline(n).split("\n").pop()! : compactLine(n, options);
+  }
+  return lines;
+}
+
+const ALERT_DOTS = [...Object.values(SEVERITY_ICON), REMINDER_ICON];
+
+/**
+ * Swaps the leading dot of each of `lines` (from `alertLines`) for ACK_ICON where it still appears at the start of a
+ * line of `html`. Lines already recoloured, or cut from the message, are left alone, so calling it again is harmless.
+ */
+export function markAlertLinesAcknowledged(html: string, lines: readonly string[]): string {
+  let out = html;
+  for (const line of lines) {
+    const dot = ALERT_DOTS.find((d) => line.startsWith(`${d} `));
+    if (!dot) continue;
+    let at = out.indexOf(line);
+    while (at > 0 && out[at - 1] !== "\n") at = out.indexOf(line, at + 1);
+    if (at < 0) continue;
+    out = `${out.slice(0, at)}${ACK_ICON}${out.slice(at + dot.length)}`;
+  }
+  return out;
 }
 
 /**
